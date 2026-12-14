@@ -1,162 +1,26 @@
 import AppKit
 
-struct ShadowCursorAppearance {
-    let image: NSImage
-    let hotSpot: CGPoint
-
-    init(image: NSImage, hotSpot: CGPoint, scale: CGFloat) {
-        let scale = scale.isFinite && scale >= 1 ? scale : 1
-        // Copy before resizing: NSCursor owns the original, potentially shared image.
-        self.image = image.copy() as! NSImage
-        self.image.size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
-        self.hotSpot = CGPoint(x: hotSpot.x * scale, y: hotSpot.y * scale)
-    }
-}
-
 @MainActor
 final class DragFeedbackOverlay {
-    private static let dotSize: CGFloat = 12
-
-    private let dotPanel: NSPanel
-    private let cursorPanel: NSPanel
-    private let dotView: NSView
-    private let cursorImageView: NSImageView
-    private let regionPanel: NSPanel
-    private let regionView: ResizeRegionPreviewView
+    private let panel = makePanel(frame: .zero)
+    private let view = ResizeRegionPreviewView(frame: .zero)
 
     init() {
-        dotPanel = Self.makePanel(
-            frame: NSRect(
-                x: 0,
-                y: 0,
-                width: Self.dotSize,
-                height: Self.dotSize
-            )
-        )
-
-        dotView = NSView(
-            frame: NSRect(
-                x: 0,
-                y: 0,
-                width: Self.dotSize,
-                height: Self.dotSize
-            )
-        )
-        dotView.wantsLayer = true
-        dotView.layer?.cornerRadius = Self.dotSize / 2
-        dotView.layer?.backgroundColor = NSColor.systemRed.cgColor
-        dotView.layer?.borderColor = NSColor.white.cgColor
-        dotView.layer?.borderWidth = 2
-        dotPanel.contentView = dotView
-
-        cursorPanel = Self.makePanel(frame: .zero)
-        cursorImageView = NSImageView(frame: .zero)
-        cursorImageView.imageScaling = .scaleNone
-        cursorPanel.contentView = cursorImageView
-
-        regionPanel = Self.makePanel(frame: .zero)
-        regionView = ResizeRegionPreviewView(frame: .zero)
-        regionPanel.contentView = regionView
+        panel.contentView = view
+        panel.setAccessibilityElement(false)
     }
 
-    func begin(at point: CGPoint, windowFrame: CGRect, target: ResizeTarget) {
-        showPointer(at: point)
-        regionView.target = target
-        updateRegionFrame(windowFrame)
-        regionPanel.orderFrontRegardless()
+    func show(_ target: ResizeTarget, frame: CGRect) {
+        guard let top = NSScreen.screens.first?.frame.maxY else { return }
+        var rect = frame
+        rect.origin.y = top - frame.maxY
+        if view.target != target { view.target = target }
+        if panel.frame != rect { panel.setFrame(rect, display: false) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
-    func showPointer(at point: CGPoint) {
-        guard let appKitPoint = appKitPoint(from: point) else {
-            hideDot()
-            return
-        }
-
-        dotPanel.setFrameOrigin(NSPoint(
-            x: point.x - Self.dotSize / 2,
-            y: appKitPoint.y - Self.dotSize / 2
-        ))
-
-        if !dotPanel.isVisible {
-            dotPanel.orderFrontRegardless()
-        }
-    }
-
-    func showShadowCursor(at point: CGPoint, image: NSImage, hotSpot: CGPoint) {
-        guard let appKitPoint = appKitPoint(from: point) else {
-            hideShadowCursor()
-            return
-        }
-
-        if cursorImageView.image !== image {
-            cursorImageView.image = image
-            cursorPanel.setContentSize(image.size)
-        }
-        cursorPanel.setFrameOrigin(NSPoint(
-            x: point.x - hotSpot.x,
-            y: appKitPoint.y - image.size.height + hotSpot.y
-        ))
-
-        if !cursorPanel.isVisible {
-            cursorPanel.orderFrontRegardless()
-        }
-    }
-
-    func hide(keepingShadowCursor: Bool = false) {
-        if regionPanel.isVisible {
-            regionPanel.orderOut(nil)
-        }
-        if dotPanel.isVisible {
-            dotPanel.orderOut(nil)
-        }
-        if !keepingShadowCursor {
-            hideShadowCursor()
-        }
-    }
-
-    func hideShadowCursor() {
-        if cursorPanel.isVisible {
-            cursorPanel.orderOut(nil)
-        }
-    }
-
-    private func hideDot() {
-        if dotPanel.isVisible {
-            dotPanel.orderOut(nil)
-        }
-    }
-
-    func updateRegionFrame(_ windowFrame: CGRect) {
-        guard let regionFrame = appKitFrame(from: windowFrame) else {
-            return
-        }
-
-        if regionPanel.frame.size == regionFrame.size {
-            regionPanel.setFrameOrigin(regionFrame.origin)
-        } else {
-            regionPanel.setFrame(regionFrame, display: false)
-        }
-    }
-
-    private func appKitFrame(from frame: CGRect) -> NSRect? {
-        guard let primaryScreen = NSScreen.screens.first else {
-            return nil
-        }
-
-        return NSRect(
-            x: frame.minX,
-            y: primaryScreen.frame.maxY - frame.maxY,
-            width: frame.width,
-            height: frame.height
-        )
-    }
-
-    private func appKitPoint(from point: CGPoint) -> CGPoint? {
-        guard let primaryScreen = NSScreen.screens.first else {
-            return nil
-        }
-
-        return CGPoint(x: point.x, y: primaryScreen.frame.maxY - point.y)
+    func hide() {
+        if panel.isVisible { panel.orderOut(nil) }
     }
 
     private static func makePanel(frame: NSRect) -> NSPanel {
@@ -170,7 +34,7 @@ final class DragFeedbackOverlay {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
-        panel.level = .screenSaver
+        panel.level = .floating
         panel.animationBehavior = .none
         panel.hidesOnDeactivate = false
         panel.isMovable = false

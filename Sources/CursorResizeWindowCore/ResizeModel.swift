@@ -1,7 +1,7 @@
 import CoreGraphics
 
 /// Quartz coordinates, with the origin at the top left.
-struct ResizeTarget: Hashable, CaseIterable {
+struct ResizeTarget: Equatable, Sendable {
     enum Band: Int {
         case start = -1, middle = 0, end = 1
 
@@ -21,32 +21,12 @@ struct ResizeTarget: Hashable, CaseIterable {
             case .end: return (length - inset)..<length
             }
         }
-
-        func anchor(min: CGFloat, max: CGFloat, inset: CGFloat, pointer: CGFloat) -> CGFloat {
-            switch self {
-            case .start: return min + inset
-            case .middle: return pointer
-            case .end: return max - inset
-            }
-        }
     }
 
     let column: Band
     let row: Band
 
-    static let leftTop = Self(column: .start, row: .start)
-    static let top = Self(column: .middle, row: .start)
-    static let rightTop = Self(column: .end, row: .start)
-    static let left = Self(column: .start, row: .middle)
     static let move = Self(column: .middle, row: .middle)
-    static let right = Self(column: .end, row: .middle)
-    static let leftBottom = Self(column: .start, row: .end)
-    static let bottom = Self(column: .middle, row: .end)
-    static let rightBottom = Self(column: .end, row: .end)
-
-    static let allCases: [Self] = [
-        .leftTop, .top, .rightTop, .left, .move, .right, .leftBottom, .bottom, .rightBottom
-    ]
 
     static func from(point: CGPoint, frame: CGRect) -> Self {
         Self(
@@ -64,144 +44,83 @@ struct ResizeTarget: Hashable, CaseIterable {
         )
     }
 
-    func applying(dx: CGFloat, dy: CGFloat, to frame: CGRect) -> CGRect {
-        if self == .move { return frame.offsetBy(dx: dx, dy: dy) }
-        let width = max(1, frame.width + dx * CGFloat(column.rawValue))
-        let height = max(1, frame.height + dy * CGFloat(row.rawValue))
-        return CGRect(
-            x: column == .start ? frame.maxX - width : frame.minX,
-            y: row == .start ? frame.maxY - height : frame.minY,
-            width: width, height: height
-        )
-    }
-
-    var anchorInset: CGFloat {
-        column != .middle && row != .middle ? 5 : 2
-    }
-
-    func lockAxes(of point: CGPoint, at anchor: CGPoint) -> CGPoint {
-        if self == .move { return point }
-        return CGPoint(
-            x: column == .middle ? anchor.x : point.x,
-            y: row == .middle ? anchor.y : point.y
+    func anchored(size: CGSize, in frame: CGRect) -> CGRect {
+        CGRect(
+            x: column == .start ? frame.maxX - size.width : frame.minX,
+            y: row == .start ? frame.maxY - size.height : frame.minY,
+            width: size.width, height: size.height
         )
     }
 }
 
-struct NativeDragMapping: Equatable {
-    static let defaultTitleBarYOffset: CGFloat = 3
-    private static let windowDisplayInset: CGFloat = 8
-
-    let anchor: CGPoint
+/// All coordinates are in global Quartz points, including displays above the primary.
+struct DragGeometry {
     let target: ResizeTarget
-    private let pointer: CGPoint
-    private let offset: CGPoint
+    let start: CGRect
+    let press: CGPoint
+    private let displays: [CGRect]
+    private let top: CGFloat
+    private let resizeLimits: CGRect
 
-    init(
-        pointer: CGPoint,
-        frame: CGRect,
-        target: ResizeTarget,
-        titleBarYOffset: CGFloat = NativeDragMapping.defaultTitleBarYOffset,
-        moveAnchor: CGPoint? = nil
-    ) {
+    // Keep fractional travel and size increments until the user reverses.
+    private var previous = CGPoint.zero
+    private var requested: CGRect
+
+    init(target: ResizeTarget, frame: CGRect, press: CGPoint, displays: [CGRect]) {
         self.target = target
-        self.pointer = pointer
+        start = frame
+        requested = frame
+        self.press = press
+        self.displays = displays
+        top = displays.map(\.minY).min() ?? -.infinity
+        // Keep the initial gap if a window already sits within 8 pt of an edge.
+        let occupied = displays.filter { $0.intersects(frame) }
+        resizeLimits = occupied.isEmpty ? .infinite : occupied.reduce(frame) {
+            $0.union($1.insetBy(dx: 8, dy: 8))
+        }
+    }
+
+    mutating func destination(at point: CGPoint, actual: CGRect) -> CGRect {
+        let travel = CGPoint(x: (point.x - press.x).rounded(), y: (point.y - press.y).rounded())
+        let dx = travel.x - previous.x
+        let dy = travel.y - previous.y
+        previous = travel
         if target == .move {
-            anchor = moveAnchor ?? CGPoint(x: pointer.x, y: frame.minY + titleBarYOffset)
-        } else {
-            let inset = target.anchorInset
-            anchor = CGPoint(
-                x: target.column.anchor(min: frame.minX, max: frame.maxX, inset: inset, pointer: pointer.x),
-                y: target.row.anchor(min: frame.minY, max: frame.maxY, inset: inset, pointer: pointer.y)
-            )
+            requested = requested.offsetBy(dx: dx, dy: dy)
+            // Retain travel through internal menu bars and gaps. Discard overshoot
+            // at the outer top edge so reversing moves the window immediately.
+            requested.origin.y = max(top, requested.minY)
+            return reachable(requested)
         }
-        offset = CGPoint(x: anchor.x - pointer.x, y: anchor.y - pointer.y)
-    }
 
-    /// Try a different title-bar location only before sending mouse-down.
-    /// A known but off-screen gap needs a verified background on the same window.
-    static func move(
-        pointer: CGPoint, frame: CGRect, displays: [CGRect], gap: CGPoint?,
-        fallbackOffset: @autoclosure () -> CGFloat,
-        isBackground: (CGPoint) -> Bool
-    ) -> Self? {
-        if let gap, frame.contains(gap) {
-            let preferred = Self(pointer: pointer, frame: frame, target: .move, moveAnchor: gap)
-            if preferred.isClickable(in: displays) { return preferred }
+        // At a size limit, reverse from the accepted edge, without first
+        // making the pointer travel back through the rejected distance.
+        func dimension(_ wanted: CGFloat, _ accepted: CGFloat, _ delta: CGFloat) -> CGFloat {
+            let reversing = (wanted - accepted) * delta < 0
+            return max(1, (reversing ? accepted : wanted) + delta)
         }
-        let fallback = Self(pointer: pointer, frame: frame, target: .move, titleBarYOffset: fallbackOffset())
-        guard frame.contains(fallback.anchor), fallback.isClickable(in: displays),
-              gap == nil || isBackground(fallback.anchor) else { return nil }
-        return fallback
-    }
-
-    func translate(_ point: CGPoint) -> CGPoint {
-        let translated = CGPoint(x: point.x + offset.x, y: point.y + offset.y)
-        return target.lockAxes(of: translated, at: anchor)
-    }
-
-    func visiblePointer(for translatedPoint: CGPoint) -> CGPoint {
-        CGPoint(
-            x: translatedPoint.x - offset.x,
-            y: translatedPoint.y - offset.y
+        let size = CGSize(
+            width: dimension(requested.width, actual.width, dx * CGFloat(target.column.rawValue)),
+            height: dimension(requested.height, actual.height, dy * CGFloat(target.row.rawValue))
         )
+        requested = target.anchored(size: size, in: start).intersection(resizeLimits)
+        return requested
     }
 
-    func isInWarpedCoordinateSpace(_ point: CGPoint) -> Bool {
-        squaredDistance(from: point, to: anchor) <= squaredDistance(from: point, to: pointer)
-    }
-
-    func translate(_ point: CGPoint, constrainedTo bounds: CGRect) -> CGPoint {
-        constrainResizePointer(translate(point), to: bounds)
-    }
-
-    func constrainWarpedPointer(_ point: CGPoint, to bounds: CGRect) -> CGPoint {
-        constrainResizePointer(target.lockAxes(of: point, at: anchor), to: bounds)
-    }
-
-    private func constrainResizePointer(_ point: CGPoint, to bounds: CGRect) -> CGPoint {
-        // A window can start closer than 8 pt to an edge. Include its starting
-        // anchor on each axis so the first event never snaps it backwards.
-        let inset = Self.windowDisplayInset + target.anchorInset
-        let left = min(anchor.x, bounds.minX + inset)
-        let right = max(anchor.x, bounds.maxX - inset)
-        let top = min(anchor.y, bounds.minY + inset)
-        let bottom = max(anchor.y, bounds.maxY - inset)
-        return CGPoint(x: min(max(point.x, left), right), y: min(max(point.y, top), bottom))
-    }
-
-    func translate(_ point: CGPoint, constrainedToAny bounds: [CGRect]) -> CGPoint {
-        constrain(translate(point), toAny: bounds)
-    }
-
-    func constrain(_ point: CGPoint, toAny bounds: [CGRect]) -> CGPoint {
-        guard !bounds.contains(where: { $0.contains(point) }) else {
-            return point
-        }
-
-        return bounds
-            .map { bounds in
-                CGPoint(
-                    x: min(max(point.x, bounds.minX), bounds.maxX),
-                    y: min(max(point.y, bounds.minY), bounds.maxY)
-                )
+    private func reachable(_ proposed: CGRect) -> CGRect {
+        // Leave a grabbable part of the title bar on the nearest work area.
+        var result = proposed
+        var distance = CGFloat.infinity
+        for screen in displays {
+            let strip = min(64, proposed.width, screen.width)
+            let x = min(max(proposed.minX, screen.minX + strip - proposed.width), screen.maxX - strip)
+            let y = min(max(proposed.minY, screen.minY), screen.maxY - min(24, proposed.height))
+            let delta = hypot(x - proposed.minX, y - proposed.minY)
+            if delta < distance {
+                result.origin = CGPoint(x: x, y: y)
+                distance = delta
             }
-            .min { lhs, rhs in
-                squaredDistance(from: point, to: lhs) < squaredDistance(from: point, to: rhs)
-            } ?? point
-    }
-
-    private func squaredDistance(from lhs: CGPoint, to rhs: CGPoint) -> CGFloat {
-        let dx = lhs.x - rhs.x
-        let dy = lhs.y - rhs.y
-        return dx * dx + dy * dy
-    }
-
-    func clickableDisplay(in bounds: [CGRect]) -> CGRect? {
-        bounds.first { $0.contains(pointer) && $0.contains(anchor) }
-    }
-
-    func isClickable(in bounds: [CGRect]) -> Bool {
-        clickableDisplay(in: bounds) != nil
+        }
+        return result
     }
 }

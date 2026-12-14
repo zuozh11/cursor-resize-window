@@ -1,90 +1,107 @@
-@preconcurrency import ApplicationServices
-import Darwin
+import ApplicationServices
 import Foundation
 import os
 
-/// One mailbox per gesture. A single serial queue orders the final write and
-/// AX setting restoration before the next gesture, even on the same window.
+/// One serial lane for hit testing and writes. A new press sees the previous
+/// release on the same window, even when the two arrive in the same run-loop turn.
 final class AXFrameApplier: @unchecked Sendable {
-    private static let queue = DispatchQueue(label: "cursor-resize-window.ax-frame-applier", qos: .userInteractive)
-    private static let enhancedUI = "AXEnhancedUserInterface" as CFString
-    private static let interval: UInt64 = {
-        var timebase = mach_timebase_info_data_t()
-        mach_timebase_info(&timebase)
-        return 8_333_333 * UInt64(timebase.denom) / UInt64(timebase.numer)
-    }()
+    private static let queue = DispatchQueue(label: "cursor-resize-window.ax", qos: .userInteractive)
+    private let pending = OSAllocatedUnfairLock<CGPoint?>(initialState: nil)
+    private let released = DispatchSemaphore(value: 0)
 
+    let target: ResizeTarget
     private let window: AXUIElement
-    private let pending = OSAllocatedUnfairLock<CGRect?>(initialState: nil)
 
-    // Only accessed on the serial queue after initialization.
-    private var lastFrame: CGRect
-    private var nextWrite: UInt64 = 0
-    private var restoreApplication: AXUIElement?
+    // Mutable geometry and AX references are only used on queue.
+    private var geometry: DragGeometry
+    private var actual: CGRect
+    private var nextUpdate = DispatchTime.now()
 
-    init(window: AXUIElement, initialFrame: CGRect) {
-        self.window = window
-        lastFrame = initialFrame
+    init?(window: AXWindow, at point: CGPoint, displays: [CGRect]) {
+        target = ResizeTarget.from(point: point, frame: window.frame)
+        guard target == .move || window.element.canSet(kAXSizeAttribute) else { return nil }
+        self.window = window.element
+        AXUIElementSetMessagingTimeout(window.element, 0.08)
+        actual = window.frame
+        geometry = DragGeometry(target: target, frame: window.frame, press: point, displays: displays)
     }
 
-    @MainActor
-    func enqueue(_ frame: CGRect) {
-        let schedule = pending.withLock { latest in
-            let needsWrite = latest == nil
-            latest = frame
-            return needsWrite
+    static func begin(at point: CGPoint, displays: [CGRect]) -> AXFrameApplier? {
+        let result = OSAllocatedUnfairLock<AXFrameApplier?>(initialState: nil)
+        let work = DispatchWorkItem {
+            guard let hit = AXWindow.hit(at: point), let window = AXWindow(hit: hit, at: point),
+                  let drag = AXFrameApplier(window: window, at: point, displays: displays) else { return }
+            result.withLock { $0 = drag }
         }
+        queue.async(execute: work)
+        // A hung app must not hold up the event stream. Late lookups never write.
+        guard work.wait(timeout: .now() + .milliseconds(35)) == .success else {
+            work.cancel()
+            return nil
+        }
+        return result.withLock { $0 }
+    }
+
+    func enqueue(
+        _ point: CGPoint, final: Bool = false,
+        feedback: @escaping @MainActor @Sendable (AXFrameApplier, CGRect) -> Void
+    ) {
+        let schedule = pending.withLock { latest in
+            defer { latest = point }
+            return latest == nil
+        }
+        if final { released.signal() }
         guard schedule else { return }
         Self.queue.async {
-            if self.nextWrite == 0 {
-                self.suspendEnhancedUI()
-            } else if self.nextWrite > mach_absolute_time() {
-                mach_wait_until(self.nextWrite)
-            }
-            let frame = self.pending.withLock { latest in
+            // Apply the first sample immediately. Merge high-rate input between
+            // frames, waking early on release so a re-grab never waits for a timer.
+            if self.nextUpdate > .now() { _ = self.released.wait(timeout: self.nextUpdate) }
+            let point = self.pending.withLock { latest in
                 defer { latest = nil }
                 return latest
             }
-            guard let frame else { return }
-            self.nextWrite = mach_absolute_time() + Self.interval
-            self.apply(frame)
+            guard let point else { return }
+            self.nextUpdate = .now() + .milliseconds(8)
+            guard let frame = self.apply(point) else { return }
+            DispatchQueue.main.async { feedback(self, frame) }
         }
     }
 
-    @MainActor
-    func finish() {
-        Self.queue.async {
-            if let application = self.restoreApplication {
-                AXUIElementSetAttributeValue(application, Self.enhancedUI, kCFBooleanTrue)
-                self.restoreApplication = nil
+    func cancel() {
+        pending.withLock { $0 = nil }
+        released.signal()
+    }
+
+    static func finishPendingUpdates() {
+        queue.sync {}
+    }
+
+    private func apply(_ point: CGPoint) -> CGRect? {
+        let next = geometry.destination(at: point, actual: actual)
+        guard next != actual else { return actual }
+        // AppKit can animate the size change past the subsequent position write.
+        // Scope the exception to this update, even if the gesture is interrupted.
+        let app = window.applicationWithEnhancedUI()
+        let enhanced = "AXEnhancedUserInterface" as CFString
+        if let app { AXUIElementSetAttributeValue(app, enhanced, kCFBooleanFalse) }
+        defer {
+            // AppKit can change the value even when the setter reports notImplemented.
+            if let app, AXUIElementSetAttributeValue(app, enhanced, kCFBooleanTrue) == .cannotComplete {
+                AXUIElementSetMessagingTimeout(app, 0.1)
+                AXUIElementSetAttributeValue(app, enhanced, kCFBooleanTrue)
             }
         }
-    }
-
-    private func suspendEnhancedUI() {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(window, &pid) == .success else { return }
-        let application = AXUIElementCreateApplication(pid)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(application, Self.enhancedUI, &value) == .success,
-              (value as? Bool) == true,
-              AXUIElementSetAttributeValue(application, Self.enhancedUI, kCFBooleanFalse) == .success
-        else { return }
-        restoreApplication = application
-    }
-
-    private func apply(_ frame: CGRect) {
-        var origin = frame.origin
-        var size = frame.size
-        if lastFrame.origin != origin,
-           let position = AXValueCreate(.cgPoint, &origin),
-           AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position) == .success {
-            lastFrame.origin = origin
+        var origin = next.origin
+        if target != .move && next.size != actual.size {
+            // The application owns its minimum, maximum and size increments.
+            // Place the moving edges using the accepted size, never the request.
+            guard window.setSize(next.size), let resized = window.frame else { return nil }
+            actual = resized
+            origin = target.anchored(size: resized.size, in: geometry.start).origin
         }
-        if lastFrame.size != size,
-           let dimensions = AXValueCreate(.cgSize, &size),
-           AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, dimensions) == .success {
-            lastFrame.size = size
-        }
+        guard origin != actual.origin else { return actual }
+        guard window.setPosition(origin), let frame = window.frame else { return nil }
+        actual = frame
+        return frame
     }
 }

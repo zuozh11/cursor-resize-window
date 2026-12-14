@@ -1,5 +1,5 @@
-@preconcurrency import ApplicationServices
-@preconcurrency import AppKit
+import ApplicationServices
+import AppKit
 @preconcurrency import CoreGraphics
 import Darwin
 import Foundation
@@ -25,70 +25,45 @@ public enum RuntimeError: Error, CustomStringConvertible {
 public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     private static let instanceLockPath = "/tmp/cursor-resize-window-\(getuid()).lock"
 
-    private var eventTap: CFMachPort?
     private var instanceLockFileDescriptor: Int32 = -1
-    private let titleBarDragSettings = TitleBarDragSettings()
-    var gesture = DragGesture.idle
-    private var previewTask: Task<Void, Never>?
-    private var dragFeedbackOverlay: DragFeedbackOverlay?
-    private var shadowCursorController: ShadowCursorController?
-
-    public override init() {
-        super.init()
-    }
+    private var mouseTap: CFMachPort?
+    private var modifierTap: CFMachPort?
+    private var gesture = DragGesture.idle
+    private var overlay: DragFeedbackOverlay?
+    private var releaseCheck: Task<Void, Never>?
 
     deinit {
-        previewTask?.cancel()
-        if instanceLockFileDescriptor >= 0 {
-            close(instanceLockFileDescriptor)
-        }
+        releaseCheck?.cancel()
+        if instanceLockFileDescriptor >= 0 { close(instanceLockFileDescriptor) }
     }
 
     public func run() throws {
         try acquireInstanceLock()
+        guard AXIsProcessTrusted() else { throw RuntimeError.accessibilityPermissionRequired }
+        // Bound each AX message in this process, including those to a stalled app.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.025)
 
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
         application.delegate = self
+        modifierTap = try installTap(for: [.flagsChanged], options: .listenOnly, callback: modifierCallback)
+        mouseTap = try installTap(
+            for: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .otherMouseDown],
+            options: .defaultTap, callback: mouseCallback
+        )
+        updateMouseTap(CGEventSource.flagsState(.hidSystemState))
+        overlay = DragFeedbackOverlay()
 
-        let promptOptions = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        guard AXIsProcessTrustedWithOptions(promptOptions) else {
-            throw RuntimeError.accessibilityPermissionRequired
+        // Both launchd and Ctrl-C should let an in-flight AX update restore
+        // the target's accessibility state before exiting.
+        let signals = [SIGTERM, SIGINT].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { NSApp.terminate(nil) }
+            source.resume()
+            return source
         }
-
-        let eventMask = [
-            CGEventType.null,
-            .leftMouseDown,
-            .leftMouseDragged,
-            .leftMouseUp,
-            .tapDisabledByTimeout,
-            .tapDisabledByUserInput
-        ].reduce(CGEventMask(0)) { mask, type in
-            mask | (1 << CGEventMask(type.rawValue))
-        }
-
-        let userInfo = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        guard let tap = CGEvent.tapCreate(
-            tap: .cghidEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: eventMask,
-            callback: eventCallback,
-            userInfo: userInfo
-        ) else {
-            throw RuntimeError.eventTapUnavailable
-        }
-
-        eventTap = tap
-        let dragFeedbackOverlay = DragFeedbackOverlay()
-        self.dragFeedbackOverlay = dragFeedbackOverlay
-        shadowCursorController = ShadowCursorController(overlay: dragFeedbackOverlay)
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        print("cursor-resize-window: running with ctrl")
-        application.run()
+        withExtendedLifetime(signals) { application.run() }
     }
 
     private func acquireInstanceLock() throws {
@@ -103,599 +78,168 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         instanceLockFileDescriptor = fileDescriptor
     }
 
-    public func applicationWillTerminate(_ notification: Notification) {
-        cancelDrag()
+    private func installTap(
+        for types: [CGEventType], options: CGEventTapOptions, callback: CGEventTapCallBack
+    ) throws -> CFMachPort {
+        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .tailAppendEventTap, options: options,
+            eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ), let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+            throw RuntimeError.eventTapUnavailable
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        return tap
     }
 
-    /// Return true to pass the incoming event through the tap.
+    public func applicationWillTerminate(_ notification: Notification) {
+        cancelDrag()
+        if let mouseTap { CFMachPortInvalidate(mouseTap) }
+        if let modifierTap { CFMachPortInvalidate(modifierTap) }
+        AXFrameApplier.finishPendingUpdates()
+    }
+
+    fileprivate func updateMouseTap(_ flags: CGEventFlags) {
+        guard let mouseTap else { return }
+        // Outside a Control gesture the only listener is a passive modifier observer.
+        let enabled = gesture.isActive || DragGesture.controlOnly(flags)
+        if CGEvent.tapIsEnabled(tap: mouseTap) != enabled {
+            CGEvent.tapEnable(tap: mouseTap, enable: enabled)
+        }
+    }
+
+    fileprivate func interrupted() {
+        cancelDrag()
+        guard AXIsProcessTrusted() else {
+            if let mouseTap { CGEvent.tapEnable(tap: mouseTap, enable: false) }
+            return
+        }
+        if let modifierTap { CGEvent.tapEnable(tap: modifierTap, enable: true) }
+        updateMouseTap(CGEventSource.flagsState(.hidSystemState))
+    }
+
+    /// Return true to deliver the original event unchanged.
     func handle(_ type: CGEventType, event: CGEvent, post: (CGEvent) -> Void) -> Bool {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            cancelDrag()
-            if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
+            interrupted()
             return true
         case .leftMouseDown:
-            // A quick release may still be buffered when the next click arrives.
-            if case .waiting(let move) = gesture, move.release != nil {
-                deliverInitialMove(move, post: post)
-            }
-            // During delayed cursor restoration, the hardware still points at
-            // the previous title bar but the user is clicking the shadow.
-            if case .idle = gesture, let visible = shadowCursorController?.visiblePoint {
-                event.location = visible
-            }
             cancelDrag()
-            guard hasOnlyControlKey(event.flags), let down = event.copy(),
-                  let route = beginDrag(at: event.location) else { return true }
-            gesture = .pressed(route, down: down)
+            guard DragGesture.controlOnly(event.flags),
+                  !CGEventSource.buttonState(.hidSystemState, button: .right),
+                  !CGEventSource.buttonState(.hidSystemState, button: .center),
+                  let down = event.copy() else { return true }
+            let displays = workAreas()
+            guard displays.contains(where: { $0.contains(event.location) }),
+                  let drag = AXFrameApplier.begin(at: event.location, displays: displays) else { return true }
+            gesture = .pressed(down, drag)
+            watchForLostRelease()
             return false
-        case .null:
-            let marker = event.getIntegerValueField(.eventSourceUserData)
-            guard InitialMove.isDelivery(marker) else { return true }
-            // A physical sample or a new press may have beaten this signal.
-            if case .waiting(let move) = gesture, move.marker == marker {
-                deliverInitialMove(move, post: post)
+        case .rightMouseDown, .otherMouseDown:
+            if case .pressed(let down, _) = gesture {
+                cancelDrag()
+                post(down)
             }
-            return false
-        case .leftMouseDragged:
-            return drag(event, post: post)
-        case .leftMouseUp:
+            return true
+        case .leftMouseDragged, .leftMouseUp:
+            let point = event.location
+            let release = type == .leftMouseUp
+            defer {
+                if release {
+                    clearGesture()
+                    updateMouseTap(event.flags)
+                }
+            }
+            let drag: AXFrameApplier
             switch gesture {
             case .idle:
                 return true
-            case .pressed(_, let down):
-                post(down)
-                finishDrag()
-                return true
-            case .waiting(let move):
-                move.coalesce(event.copy() ?? event)
-                if DispatchTime.now() >= move.deadline {
-                    deliverInitialMove(move, post: post)
+            case .pressed(let down, let pending):
+                guard DragGesture.controlOnly(event.flags),
+                      DragGesture.moved(from: down.location, to: point) else {
+                    if !release && DragGesture.controlOnly(event.flags) { return false }
+                    // A click or shortcut gets its original down just before the
+                    // current event. No coordinates, modifiers or timestamps change.
+                    clearGesture()
+                    post(down)
+                    return true
                 }
-                return false
-            case .dragging(.native(let state)):
-                releaseNative(event, state: state)
-                return true
-            case .dragging(.accessibility(let state)):
-                resize(state, to: event.location)
-                finishDrag()
-                return false
+                drag = pending
+                gesture = .dragging(drag)
+            case .dragging(let current):
+                drag = current
             }
+            drag.enqueue(point, final: release) { [weak self] sender, frame in
+                guard let self, case .dragging(let current) = gesture, sender === current else { return }
+                overlay?.show(sender.target, frame: frame)
+            }
+            return false
         default:
             return true
         }
     }
 
-    private func drag(_ event: CGEvent, post: (CGEvent) -> Void) -> Bool {
-        switch gesture {
-        case .idle:
-            return true
-        case .pressed(let route, let down):
-            gesture = .dragging(route)
-            switch route {
-            case .accessibility(let state):
-                resize(state, to: event.location)
-                return false
-            case .native(let state):
-                if state.isMove, let id = state.windowID,
-                   let current = Self.readWindowFrame(id), !state.rebaseMove(to: current) {
-                    finishDrag()
-                    post(down)
-                    return true
-                }
-                // The first drag was sampled before the physical pointer warp.
-                let location = state.translate(event.location)
-                let anchor = state.mapping.anchor
-                let hidden = shadowCursorController?.begin(at: state.mapping.visiblePointer(for: anchor)) == true
-                if state.isMove {
-                    guard let sample = event.copy() else {
-                        cancelDrag()
-                        post(down)
-                        return true
-                    }
-                    rewrite(sample, at: location, state: state)
-                    down.flags.remove(.maskControl)
-                    prepareNativeMouseDown(down, at: anchor)
-                    if eventTap != nil && !state.warpPointerToAnchor() { shadowCursorController?.cancel() }
-                    down.timestamp = DispatchTime.now().uptimeNanoseconds
-                    // The original HID press was consumed. Send it once at the
-                    // session boundary, independently of the discarded drag.
-                    if eventTap != nil {
-                        down.post(tap: .cgSessionEventTap)
-                    } else {
-                        post(down)
-                    }
-                    waitForMove(InitialMove(state: state, drag: sample))
-                    return false
-                }
-                if hidden && !state.warpPointerToAnchor() {
-                    shadowCursorController?.cancel()
-                }
-                down.flags.remove(.maskControl)
-                prepareNativeMouseDown(down, at: anchor)
-                post(down)
-                rewrite(event, at: location, state: state)
-                updateFeedback(state, at: location)
-                return true
-            }
-        case .waiting(let move):
-            guard move.release == nil else { return false }
-            rewrite(event, at: move.state.translate(event.location), state: move.state)
-            // If physical input beats the queued signal, deliver it directly.
-            // The signal can no longer claim this gesture after the transition.
-            if DispatchTime.now() >= move.deadline {
-                prepareInitialMove(move, event: event)
-                updateFeedback(move.state, at: event.location)
-                return true
-            }
-            move.coalesce(event.copy() ?? event)
-            return false
-        case .dragging(.native(let state)):
-            rewrite(event, at: state.translate(event.location), state: state)
-            if state.isMove { event.timestamp = DispatchTime.now().uptimeNanoseconds }
-            updateFeedback(state, at: event.location)
-            return true
-        case .dragging(.accessibility(let state)):
-            resize(state, to: event.location)
-            return false
-        }
-    }
-
-    private func waitForMove(_ move: InitialMove) {
-        gesture = .waiting(move)
-        if eventTap != nil { move.schedule() }
-    }
-
-    private func prepareInitialMove(_ move: InitialMove, event: CGEvent) {
-        // Buffered samples can predate the redirected down. Two steps cut
-        // from one sample also need distinct delivery times.
-        event.timestamp = DispatchTime.now().uptimeNanoseconds
-        if let continuation = move.prepareDelivery(event) {
-            waitForMove(continuation)
-        } else {
-            gesture = .dragging(.native(move.state))
-        }
-    }
-
-    private func deliverInitialMove(_ move: InitialMove, post: (CGEvent) -> Void) {
-        prepareInitialMove(move, event: move.drag)
-        post(move.drag)
-        updateFeedback(move.state, at: move.drag.location)
-        if let up = move.release {
-            releaseNative(up, state: move.state)
-            post(up)
-        }
-    }
-
-    private func beginDrag(at point: CGPoint) -> DragRoute? {
-        guard let window = windowElement(at: point),
-              let route = dragRoute(for: window, at: point) else { return nil }
-        if case .native(let state) = route {
-            activateApplicationIfNeeded(for: window)
-            dragFeedbackOverlay?.begin(
-                at: state.mapping.anchor, windowFrame: state.previewFrame, target: state.mapping.target
-            )
-        }
-        return route
-    }
-
-    func dragRoute(for window: AXUIElement, at point: CGPoint) -> DragRoute? {
-        guard let axFrame = frame(of: window), !axFrame.isEmpty else { return nil }
-        let server = windowSnapshot(for: window, axFrame: axFrame, at: point)
-        let frame = server?.frame ?? axFrame
-        let target = ResizeTarget.from(point: point, frame: frame)
-        let displays = activeScreenBounds(visibleOnly: true)
-        let nativeMapping: NativeDragMapping
-        var buttonGapRadius: CGFloat?
-        if target == .move {
-            let buttons = trafficLightGap(for: window)
-            let gap = buttons.map {
-                CGPoint(x: frame.minX + ($0.midX - axFrame.minX), y: frame.minY + ($0.midY - axFrame.minY))
-            }
-            guard let move = NativeDragMapping.move(
-                pointer: point, frame: frame, displays: displays,
-                gap: gap, fallbackOffset: titleBarYOffset(for: window),
-                isBackground: { self.isWindowBackground(at: $0, of: window) }
-            ) else { return nil }
-            nativeMapping = move
-            if let buttons, move.anchor == gap {
-                buttonGapRadius = min(buttons.width, buttons.height) / 2
-            }
-        } else {
-            nativeMapping = NativeDragMapping(pointer: point, frame: frame, target: target)
-        }
-        if let displayBounds = nativeMapping.clickableDisplay(in: displays) {
-            let state = NativeDragState(
-                windowID: server?.id,
-                mapping: nativeMapping,
-                displayBounds: displayBounds,
-                screenBounds: target == .move ? activeScreenBounds(visibleOnly: false) : [],
-                frame: frame, buttonGapRadius: buttonGapRadius
-            )
-            return .native(state)
-        }
-        guard target != .move else { return nil }
-        return .accessibility(AccessibilityDrag(window: window, point: point, frame: frame, target: target))
-    }
-
-    private func trafficLightGap(for window: AXUIElement) -> CGRect? {
-        func buttonFrame(for attribute: String) -> CGRect? {
-            var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(window, attribute as CFString, &value) == .success,
-                  let value,
-                  CFGetTypeID(value) == AXUIElementGetTypeID(),
-                  let buttonFrame = frame(of: value as! AXUIElement),
-                  buttonFrame.width > 0, buttonFrame.height > 0
-            else {
-                return nil
-            }
-            return buttonFrame
-        }
-
-        guard let yellowFrame = buttonFrame(for: kAXMinimizeButtonAttribute),
-              let greenFrame = buttonFrame(for: kAXZoomButtonAttribute),
-              yellowFrame.maxX < greenFrame.minX
-        else {
-            return nil
-        }
-        let gapTop = max(yellowFrame.minY, greenFrame.minY)
-        let gapBottom = min(yellowFrame.maxY, greenFrame.maxY)
-        guard gapTop < gapBottom else { return nil }
-
-        return CGRect(
-            x: yellowFrame.maxX, y: gapTop,
-            width: greenFrame.minX - yellowFrame.maxX, height: gapBottom - gapTop
-        )
-    }
-
-    private func titleBarYOffset(for window: AXUIElement) -> CGFloat {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(window, &pid) == .success else {
-            return NativeDragMapping.defaultTitleBarYOffset
-        }
-
-        let bundleIdentifier = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
-        return titleBarDragSettings.yOffset(for: bundleIdentifier)
-    }
-
-    private func activeScreenBounds(visibleOnly: Bool) -> [CGRect] {
-        let screens = NSScreen.screens
-        guard let primaryScreen = screens.first else {
-            return []
-        }
-
-        let flipReference = primaryScreen.frame.maxY
-        return screens.map { screen in
-            let frame = visibleOnly ? screen.visibleFrame : screen.frame
-            return CGRect(
-                x: frame.minX,
-                y: flipReference - frame.maxY,
-                width: frame.width,
-                height: frame.height
-            )
-        }
-    }
-
-    private func resize(_ state: AccessibilityDrag, to point: CGPoint) {
-        if let frame = state.update(to: point) {
-            state.applier.enqueue(frame)
-        }
-    }
-
-    private func rewrite(_ event: CGEvent, at point: CGPoint, state: NativeDragState) {
-        event.flags.remove(.maskControl)
-        event.setIntegerValueField(.mouseEventClickState, value: 1)
-        event.location = point
-        shadowCursorController?.update(at: state.mapping.visiblePointer(for: point))
-    }
-
-    private func updateFeedback(_ state: NativeDragState, at point: CGPoint) {
-        guard let overlay = dragFeedbackOverlay else { return }
-        overlay.showPointer(at: point)
-        guard let id = state.windowID else {
-            overlay.updateRegionFrame(state.updatePreviewFrame(for: point))
-            return
-        }
-        guard previewTask == nil else { return }
-        // Keep Window Server reads on the same actor as panel commits, but
-        // outside the HID callback. Concurrent reads can stall AppKit commits.
-        // Tiling can change the frame even when the pointer pauses.
-        previewTask = Task { @MainActor [weak self] in
+    private func watchForLostRelease() {
+        // A disconnected device or a session switch can lose the matching mouse-up.
+        releaseCheck = Task { [weak self] in
             while !Task.isCancelled {
-                if let frame = Self.readWindowFrame(id) {
-                    self?.displayPreview(frame, for: id)
-                }
-                do { try await Task.sleep(for: .milliseconds(8)) }
+                do { try await Task.sleep(for: .milliseconds(300)) }
                 catch { return }
+                guard !Task.isCancelled, let self else { return }
+                if !CGEventSource.buttonState(.hidSystemState, button: .left) || !AXIsProcessTrusted() {
+                    self.interrupted()
+                    return
+                }
             }
         }
-    }
-
-    private static func readWindowFrame(_ id: CGWindowID) -> CGRect? {
-        guard let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
-              (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id else { return nil }
-        return windowBounds(info)
-    }
-
-    private func displayPreview(_ frame: CGRect, for id: CGWindowID) {
-        guard !Task.isCancelled, case .dragging(.native(let state)) = gesture,
-              state.windowID == id, state.observeWindowFrame(frame) else { return }
-        dragFeedbackOverlay?.updateRegionFrame(frame)
-    }
-
-    private func releaseNative(_ event: CGEvent, state: NativeDragState) {
-        event.flags.remove(.maskControl)
-        event.setIntegerValueField(.mouseEventClickState, value: 1)
-        event.location = state.translate(event.location)
-        if state.isMove { event.timestamp = DispatchTime.now().uptimeNanoseconds }
-        shadowCursorController?.finishAfterMouseUp(
-            at: state.mapping.visiblePointer(for: event.location),
-            restoreDelay: state.isMove ? .milliseconds(20) : nil
-        )
-        finishDrag()
-    }
-
-    private func finishDrag() {
-        previewTask?.cancel()
-        previewTask = nil
-        if case .dragging(.accessibility(let state)) = gesture { state.applier.finish() }
-        gesture = .idle
-        dragFeedbackOverlay?.hide(keepingShadowCursor: shadowCursorController?.isActive == true)
     }
 
     private func cancelDrag() {
-        shadowCursorController?.cancel()
-        if case .idle = gesture { return }
-        finishDrag()
+        if case .dragging(let drag) = gesture { drag.cancel() }
+        clearGesture()
     }
 
-    private func activateApplicationIfNeeded(for window: AXUIElement) {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(window, &pid) == .success else {
-            return
-        }
-
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else {
-            return
-        }
-        _ = NSRunningApplication(processIdentifier: pid)?.activate()
+    private func clearGesture() {
+        releaseCheck?.cancel()
+        releaseCheck = nil
+        gesture = .idle
+        overlay?.hide()
     }
 
-    private func element(at point: CGPoint) -> AXUIElement? {
-        var element: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(
-            AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &element
-        ) == .success else { return nil }
-        return element
-    }
-
-    private func isWindowBackground(at point: CGPoint, of window: AXUIElement) -> Bool {
-        guard let hit = element(at: point),
-              let role = stringAttribute(hit, kAXRoleAttribute),
-              [kAXWindowRole, kAXGroupRole, kAXToolbarRole, "AXTitleBar"].contains(role),
-              let owner = enclosingWindow(for: hit) else { return false }
-        return CFEqual(owner, window)
-    }
-
-    private func windowElement(at point: CGPoint) -> AXUIElement? {
-        if let hit = element(at: point), let window = enclosingWindow(for: hit) {
-            return window
+    private func workAreas() -> [CGRect] {
+        let screens = NSScreen.screens
+        guard let top = screens.first?.frame.maxY else { return [] }
+        return screens.map {
+            var rect = $0.visibleFrame
+            rect.origin.y = top - rect.maxY
+            return rect
         }
-        return windowFromWindowServer(at: point)
-    }
-
-    private func windowFromWindowServer(at point: CGPoint) -> AXUIElement? {
-        guard let pid = windowOwnerPIDFromWindowServer(at: point) else {
-            return nil
-        }
-
-        let application = AXUIElementCreateApplication(pid)
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement]
-        else {
-            return nil
-        }
-
-        // A full-window helper can precede its owner in AXWindows. Never
-        // substitute a different window merely because it overlaps the hit.
-        var helper: (window: AXUIElement, frame: CGRect)?
-        var standard: AXUIElement?
-        for window in windows {
-            guard stringAttribute(window, kAXRoleAttribute) == kAXWindowRole as String,
-                  let bounds = frame(of: window), bounds.contains(point) else { continue }
-            let subrole = stringAttribute(window, kAXSubroleAttribute)
-            if helper == nil {
-                guard subrole == kAXUnknownSubrole as String else { return window }
-                helper = (window, bounds)
-            } else if bounds == helper?.frame, subrole == kAXStandardWindowSubrole as String {
-                guard standard == nil else { return nil }
-                standard = window
-            }
-        }
-        return standard ?? helper?.window
-    }
-
-    private func windowSnapshot(
-        for window: AXUIElement, axFrame: CGRect, at point: CGPoint
-    ) -> (id: CGWindowID, frame: CGRect)? {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(window, &pid) == .success,
-              let windows = CGWindowListCopyWindowInfo(
-                [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
-              ) as? [[String: Any]] else { return nil }
-        // While a window is settling, AX can report the destination before
-        // Window Server gets there. Only accept an unambiguous same-app hit.
-        let hits: [(id: CGWindowID, frame: CGRect)] = windows.compactMap { item in
-            guard windowOwnerPID(item) == pid, windowLayer(item) == 0,
-                  let bounds = Self.windowBounds(item), bounds.contains(point),
-                  let id = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { return nil }
-            return (id, bounds)
-        }
-        if hits.count <= 1 { return hits.first }
-        // A helper and its owner can have identical bounds. Resolve the
-        // actual AX owner when possible and never break a tie by list order.
-        var id = CGWindowID(0)
-        if Self.axWindowID?(window, &id) == .success, id != 0 {
-            return hits.first { $0.id == id }
-        }
-        let exact = hits.filter { $0.frame == axFrame }
-        return exact.count == 1 ? exact.first : nil
-    }
-
-    private typealias WindowIDLookup = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
-    private static let axWindowID: WindowIDLookup? = {
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
-        else { return nil }
-        return unsafeBitCast(symbol, to: WindowIDLookup.self)
-    }()
-
-    private func windowOwnerPIDFromWindowServer(at point: CGPoint) -> pid_t? {
-        guard let windowInfoList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return nil
-        }
-
-        for windowInfo in windowInfoList {
-            guard windowLayer(windowInfo) == 0,
-                  let bounds = Self.windowBounds(windowInfo),
-                  bounds.contains(point),
-                  let pid = windowOwnerPID(windowInfo)
-            else {
-                continue
-            }
-
-            return pid
-        }
-
-        return nil
-    }
-
-    private func windowLayer(_ windowInfo: [String: Any]) -> Int? {
-        windowInfo[kCGWindowLayer as String] as? Int
-    }
-
-    private func windowOwnerPID(_ windowInfo: [String: Any]) -> pid_t? {
-        guard let ownerPID = windowInfo[kCGWindowOwnerPID as String] as? pid_t else {
-            return nil
-        }
-
-        return ownerPID
-    }
-
-    private static func windowBounds(_ windowInfo: [String: Any]) -> CGRect? {
-        guard let boundsDictionary = windowInfo[kCGWindowBounds as String] else {
-            return nil
-        }
-
-        return CGRect(dictionaryRepresentation: boundsDictionary as! CFDictionary)
-    }
-
-    func enclosingWindow(for element: AXUIElement) -> AXUIElement? {
-        // AXWindow points straight to the owning window even inside deep
-        // web content. Only walk parents for apps without that attribute.
-        var owner: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &owner) == .success,
-           let owner, CFGetTypeID(owner) == AXUIElementGetTypeID() {
-            let window = owner as! AXUIElement
-            if stringAttribute(window, kAXRoleAttribute) == kAXWindowRole as String { return window }
-        }
-        var current: AXUIElement? = element
-        for _ in 0..<12 {
-            guard let candidate = current else {
-                return nil
-            }
-
-            if stringAttribute(candidate, kAXRoleAttribute) == kAXWindowRole as String {
-                return candidate
-            }
-
-            var parent: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(candidate, kAXParentAttribute as CFString, &parent) == .success,
-                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID()
-            else {
-                return nil
-            }
-            current = (parent as! AXUIElement)
-        }
-
-        return nil
-    }
-
-    private func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else {
-            return nil
-        }
-        return value as? String
-    }
-
-    private func frame(of element: AXUIElement) -> CGRect? {
-        var positionRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-
-        guard
-            AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionRef) == .success,
-            AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-            let positionRef,
-            let sizeRef,
-            CFGetTypeID(positionRef) == AXValueGetTypeID(),
-            CFGetTypeID(sizeRef) == AXValueGetTypeID()
-        else {
-            return nil
-        }
-
-        let positionValue = positionRef as! AXValue
-        let sizeValue = sizeRef as! AXValue
-        var position = CGPoint.zero
-        var size = CGSize.zero
-        guard
-            AXValueGetValue(positionValue, .cgPoint, &position),
-            AXValueGetValue(sizeValue, .cgSize, &size)
-        else {
-            return nil
-        }
-
-        return CGRect(origin: position, size: size)
     }
 }
 
-private func hasOnlyControlKey(_ flags: CGEventFlags) -> Bool {
-    let keyMask: CGEventFlags = [.maskControl, .maskCommand, .maskAlternate, .maskShift, .maskSecondaryFn]
-    return flags.intersection(keyMask) == .maskControl
-}
-
-func prepareNativeMouseDown(
-    _ event: CGEvent,
-    at point: CGPoint
-) {
-    event.type = .leftMouseDown
-    event.location = point
-    event.setIntegerValueField(.mouseEventDeltaX, value: 0)
-    event.setIntegerValueField(.mouseEventDeltaY, value: 0)
-    event.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-    event.setIntegerValueField(.mouseEventClickState, value: 1)
-    event.setDoubleValueField(.mouseEventPressure, value: 1)
-}
-
-private func eventCallback(
-    proxy: CGEventTapProxy,
-    type: CGEventType,
-    event: CGEvent,
-    refcon: UnsafeMutableRawPointer?
+private func modifierCallback(
+    proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    guard let refcon else {
-        return Unmanaged.passUnretained(event)
+    if let refcon {
+        let app = Unmanaged<WindowResizeApp>.fromOpaque(refcon).takeUnretainedValue()
+        MainActor.assumeIsolated {
+            if type == .flagsChanged { app.updateMouseTap(event.flags) }
+            else { app.interrupted() }
+        }
     }
+    return Unmanaged.passUnretained(event)
+}
 
+private func mouseCallback(
+    proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let refcon else { return Unmanaged.passUnretained(event) }
     let app = Unmanaged<WindowResizeApp>.fromOpaque(refcon).takeUnretainedValue()
-    // The tap source is installed on the main run loop in run().
-    // The proxy is only valid during this synchronous callback.
+    // Both sources run on the main run loop. The proxy cannot escape the callback.
     nonisolated(unsafe) let tapProxy = proxy
-    let passThrough = MainActor.assumeIsolated {
+    let pass = MainActor.assumeIsolated {
         app.handle(type, event: event) { $0.tapPostEvent(tapProxy) }
     }
-    return passThrough ? Unmanaged.passUnretained(event) : nil
+    return pass ? Unmanaged.passUnretained(event) : nil
 }
