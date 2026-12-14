@@ -24,7 +24,7 @@ The utility writes the owning window’s Accessibility position and size directl
 
 ## Install
 
-Requires macOS 13 or later.
+Requires macOS 13 or later. Homebrew builds from source with Xcode 16 or later and Swift 6.
 
 ```sh
 brew tap zuozh11/tap
