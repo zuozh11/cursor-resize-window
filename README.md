@@ -55,6 +55,8 @@ After releasing a center drag, the real cursor remains hidden for another 20 ms 
 
 ## Per-app Title-bar Offset
 
+The utility asks the clicked control for its owning Accessibility window before walking its parents. This keeps deeply nested content linked to the correct title bar, even when a companion window covers the same rectangle. When multiple Window Server windows match, the utility uses the optional private macOS function `_AXUIElementGetWindow` to identify the owner. If that function is unavailable and the bounds are ambiguous, the preview uses pointer displacement.
+
 Center movement starts the native drag at the midpoint of the gap between the yellow and green window buttons, vertically centered within their shared height. Button positions come from Accessibility's window minimize-button and zoom-button attributes. The target is checked against the current window position at the start of a drag so a quick re-grab can follow a moving window. The red dot shows the selected target; this point is not guaranteed to be draggable in every app.
 
 When either button position is unavailable or there is no valid gap between them, movement uses the original mouse-down X coordinate and a default offset of 3 points below the window's top edge. If a known gap is off the pointer’s display or outside its visible area, the same fallback is considered only when Accessibility identifies a background element belonging to the original window. An exposed button, tab or different window will not be clicked in that case. The check happens before mouse-down, and the utility never retries a click after delivery.
@@ -109,6 +111,14 @@ brew services list
 swift build
 swift test
 swift run cursor-resize-window
+```
+
+To verify title-bar targeting in a running app with standard window buttons, run the read-only check below from a terminal with Accessibility access. It compares the center hit, the button gap and the preview window ID against the app's main window. It leaves the pointer and window in place. Actual movement still needs a live drag.
+
+```sh
+mkdir -p .build
+swiftc -swift-version 6 Sources/CursorResizeWindowCore/*.swift Tests/Integration/TitleBarTargetCheck.swift -o .build/title-bar-check
+.build/title-bar-check com.electron.lark
 ```
 
 To check rapid consecutive Accessibility resizes, run this from a terminal with Accessibility access. The check opens and closes two temporary test windows and compares their final sizes. It leaves the running service alone.

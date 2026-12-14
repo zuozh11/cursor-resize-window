@@ -268,9 +268,19 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     }
 
     private func beginDrag(at point: CGPoint) -> DragRoute? {
-        guard let window = windowElement(at: point), let axFrame = frame(of: window),
-              !axFrame.isEmpty else { return nil }
+        guard let window = windowElement(at: point),
+              let route = dragRoute(for: window, at: point) else { return nil }
+        if case .native(let state) = route {
+            activateApplicationIfNeeded(for: window)
+            dragFeedbackOverlay?.begin(
+                at: state.mapping.anchor, windowFrame: state.previewFrame, target: state.mapping.target
+            )
+        }
+        return route
+    }
 
+    func dragRoute(for window: AXUIElement, at point: CGPoint) -> DragRoute? {
+        guard let axFrame = frame(of: window), !axFrame.isEmpty else { return nil }
         let server = windowSnapshot(for: window, axFrame: axFrame, at: point)
         let frame = server?.frame ?? axFrame
         let target = ResizeTarget.from(point: point, frame: frame)
@@ -302,8 +312,6 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
                 screenBounds: target == .move ? activeScreenBounds(visibleOnly: false) : [],
                 frame: frame, buttonGapRadius: buttonGapRadius
             )
-            activateApplicationIfNeeded(for: window)
-            dragFeedbackOverlay?.begin(at: nativeMapping.anchor, windowFrame: frame, target: target)
             return .native(state)
         }
         guard target != .move else { return nil }
@@ -489,15 +497,23 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
             return nil
         }
 
-        return windows.first { window in
+        // A full-window helper can precede its owner in AXWindows. Never
+        // substitute a different window merely because it overlaps the hit.
+        var helper: (window: AXUIElement, frame: CGRect)?
+        var standard: AXUIElement?
+        for window in windows {
             guard stringAttribute(window, kAXRoleAttribute) == kAXWindowRole as String,
-                  let frame = frame(of: window)
-            else {
-                return false
+                  let bounds = frame(of: window), bounds.contains(point) else { continue }
+            let subrole = stringAttribute(window, kAXSubroleAttribute)
+            if helper == nil {
+                guard subrole == kAXUnknownSubrole as String else { return window }
+                helper = (window, bounds)
+            } else if bounds == helper?.frame, subrole == kAXStandardWindowSubrole as String {
+                guard standard == nil else { return nil }
+                standard = window
             }
-
-            return frame.contains(point)
         }
+        return standard ?? helper?.window
     }
 
     private func windowSnapshot(
@@ -510,17 +526,29 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
               ) as? [[String: Any]] else { return nil }
         // While a window is settling, AX can report the destination before
         // Window Server gets there. Only accept an unambiguous same-app hit.
-        var candidate: (CGWindowID, CGRect)?
-        var ambiguous = false
-        for item in windows where windowOwnerPID(item) == pid && windowLayer(item) == 0 {
-            guard let bounds = Self.windowBounds(item), bounds.contains(point),
-                  let id = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
-            if bounds == axFrame { return (id, bounds) }
-            if candidate != nil { ambiguous = true }
-            candidate = (id, bounds)
+        let hits: [(id: CGWindowID, frame: CGRect)] = windows.compactMap { item in
+            guard windowOwnerPID(item) == pid, windowLayer(item) == 0,
+                  let bounds = Self.windowBounds(item), bounds.contains(point),
+                  let id = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { return nil }
+            return (id, bounds)
         }
-        return ambiguous ? nil : candidate
+        if hits.count <= 1 { return hits.first }
+        // A helper and its owner can have identical bounds. Resolve the
+        // actual AX owner when possible and never break a tie by list order.
+        var id = CGWindowID(0)
+        if Self.axWindowID?(window, &id) == .success, id != 0 {
+            return hits.first { $0.id == id }
+        }
+        let exact = hits.filter { $0.frame == axFrame }
+        return exact.count == 1 ? exact.first : nil
     }
+
+    private typealias WindowIDLookup = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private static let axWindowID: WindowIDLookup? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
+        else { return nil }
+        return unsafeBitCast(symbol, to: WindowIDLookup.self)
+    }()
 
     private func windowOwnerPIDFromWindowServer(at point: CGPoint) -> pid_t? {
         guard let windowInfoList = CGWindowListCopyWindowInfo(
@@ -565,9 +593,16 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         return CGRect(dictionaryRepresentation: boundsDictionary as! CFDictionary)
     }
 
-    private func enclosingWindow(for element: AXUIElement) -> AXUIElement? {
+    func enclosingWindow(for element: AXUIElement) -> AXUIElement? {
+        // AXWindow points straight to the owning window even inside deep
+        // web content. Only walk parents for apps without that attribute.
+        var owner: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &owner) == .success,
+           let owner, CFGetTypeID(owner) == AXUIElementGetTypeID() {
+            let window = owner as! AXUIElement
+            if stringAttribute(window, kAXRoleAttribute) == kAXWindowRole as String { return window }
+        }
         var current: AXUIElement? = element
-
         for _ in 0..<12 {
             guard let candidate = current else {
                 return nil
