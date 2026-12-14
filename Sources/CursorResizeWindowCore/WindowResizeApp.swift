@@ -205,12 +205,12 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate, @unchecked 
                 target: target
             )
             beginDragFeedback(at: nativeMapping.anchor, windowFrame: frame, target: target)
-        } else if let resizeDirection = target.resizeDirection {
+        } else if target != .move {
             dragState = DragState(
                 window: window,
                 downLocation: point,
                 frame: frame,
-                direction: resizeDirection
+                target: target
             )
             frameApplier.beginDrag(for: window, initialFrame: frame)
         } else {
@@ -298,12 +298,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate, @unchecked 
             return
         }
 
-        let frame = ResizeModel.resize(
-            frame: dragState.frame,
-            direction: dragState.direction,
-            dx: dx,
-            dy: dy
-        )
+        let frame = dragState.target.applying(dx: dx, dy: dy, to: dragState.frame)
 
         if frame != dragState.frame {
             frameApplier.enqueue(window: dragState.window, frame: frame)
@@ -764,17 +759,7 @@ final class NativeDragState {
         let dx = nextSynthesizedPointer.x - synthesizedPointer.x
         let dy = nextSynthesizedPointer.y - synthesizedPointer.y
 
-        if target == .move {
-            previewFrame = previewFrame.offsetBy(dx: dx, dy: dy)
-        } else if let direction = target.resizeDirection {
-            previewFrame = ResizeModel.resize(
-                frame: previewFrame,
-                direction: direction,
-                dx: dx,
-                dy: dy
-            )
-        }
-
+        previewFrame = target.applying(dx: dx, dy: dy, to: previewFrame)
         synthesizedPointer = nextSynthesizedPointer
         return previewFrame
     }
@@ -955,18 +940,18 @@ private final class DragState: @unchecked Sendable {
     let window: AXUIElement
     var downLocation: CGPoint
     var frame: CGRect
-    let direction: ResizeDirection
+    let target: ResizeTarget
 
     init(
         window: AXUIElement,
         downLocation: CGPoint,
         frame: CGRect,
-        direction: ResizeDirection
+        target: ResizeTarget
     ) {
         self.window = window
         self.downLocation = downLocation
         self.frame = frame
-        self.direction = direction
+        self.target = target
     }
 }
 

@@ -200,48 +200,29 @@ private final class ResizeRegionPreviewView: NSView {
         }
     }
 
+    override var isFlipped: Bool { true }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
-        let leftWidth = bounds.width * ResizeTarget.middleBandMin
-        let middleWidth = bounds.width * (ResizeTarget.middleBandMax - ResizeTarget.middleBandMin)
-        let bottomHeight = bounds.height * ResizeTarget.middleBandMin
-        let middleHeight = bounds.height * (ResizeTarget.middleBandMax - ResizeTarget.middleBandMin)
-        let middleColumn = NSRect(
-            x: leftWidth,
-            y: 0,
-            width: middleWidth,
-            height: bounds.height
-        )
-        let middleRow = NSRect(
-            x: 0,
-            y: bottomHeight,
-            width: bounds.width,
-            height: middleHeight
-        )
-
+        let center = ResizeTarget.move.region(in: bounds)
         NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
-        middleColumn.fill()
-        middleRow.fill()
+        NSRect(x: center.minX, y: bounds.minY, width: center.width, height: bounds.height).fill()
+        NSRect(x: bounds.minX, y: center.minY, width: bounds.width, height: center.height).fill()
 
         NSColor.systemRed.withAlphaComponent(0.28).setFill()
-        targetRect(
-            leftWidth: leftWidth,
-            middleWidth: middleWidth,
-            bottomHeight: bottomHeight,
-            middleHeight: middleHeight
-        ).fill()
+        target.region(in: bounds).fill()
 
         let grid = NSBezierPath()
         grid.lineWidth = 1
-        grid.move(to: NSPoint(x: leftWidth, y: 0))
-        grid.line(to: NSPoint(x: leftWidth, y: bounds.height))
-        grid.move(to: NSPoint(x: leftWidth + middleWidth, y: 0))
-        grid.line(to: NSPoint(x: leftWidth + middleWidth, y: bounds.height))
-        grid.move(to: NSPoint(x: 0, y: bottomHeight))
-        grid.line(to: NSPoint(x: bounds.width, y: bottomHeight))
-        grid.move(to: NSPoint(x: 0, y: bottomHeight + middleHeight))
-        grid.line(to: NSPoint(x: bounds.width, y: bottomHeight + middleHeight))
+        for x in [center.minX, center.maxX] {
+            grid.move(to: NSPoint(x: x, y: bounds.minY))
+            grid.line(to: NSPoint(x: x, y: bounds.maxY))
+        }
+        for y in [center.minY, center.maxY] {
+            grid.move(to: NSPoint(x: bounds.minX, y: y))
+            grid.line(to: NSPoint(x: bounds.maxX, y: y))
+        }
         NSColor.white.withAlphaComponent(0.72).setStroke()
         grid.stroke()
 
@@ -249,38 +230,5 @@ private final class ResizeRegionPreviewView: NSView {
         border.lineWidth = 1
         NSColor.controlAccentColor.withAlphaComponent(0.9).setStroke()
         border.stroke()
-    }
-
-    private func targetRect(
-        leftWidth: CGFloat,
-        middleWidth: CGFloat,
-        bottomHeight: CGFloat,
-        middleHeight: CGFloat
-    ) -> NSRect {
-        let rightOrigin = leftWidth + middleWidth
-        let topOrigin = bottomHeight + middleHeight
-        let rightWidth = bounds.width - rightOrigin
-        let topHeight = bounds.height - topOrigin
-
-        switch target {
-        case .leftTop:
-            return NSRect(x: 0, y: topOrigin, width: leftWidth, height: topHeight)
-        case .top:
-            return NSRect(x: leftWidth, y: topOrigin, width: middleWidth, height: topHeight)
-        case .rightTop:
-            return NSRect(x: rightOrigin, y: topOrigin, width: rightWidth, height: topHeight)
-        case .left:
-            return NSRect(x: 0, y: bottomHeight, width: leftWidth, height: middleHeight)
-        case .move:
-            return NSRect(x: leftWidth, y: bottomHeight, width: middleWidth, height: middleHeight)
-        case .right:
-            return NSRect(x: rightOrigin, y: bottomHeight, width: rightWidth, height: middleHeight)
-        case .leftBottom:
-            return NSRect(x: 0, y: 0, width: leftWidth, height: bottomHeight)
-        case .bottom:
-            return NSRect(x: leftWidth, y: 0, width: middleWidth, height: bottomHeight)
-        case .rightBottom:
-            return NSRect(x: rightOrigin, y: 0, width: rightWidth, height: bottomHeight)
-        }
     }
 }

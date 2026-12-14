@@ -42,21 +42,23 @@ final class ResizeModelTests: XCTestCase {
         XCTAssertEqual(ResizeTarget.from(point: point, frame: frame), .top)
     }
 
-    func testMapsResizeTargetsToDirections() {
-        let expected: [ResizeTarget: ResizeDirection?] = [
-            .move: nil,
-            .left: .left,
-            .right: .right,
-            .top: .top,
-            .bottom: .bottom,
-            .leftTop: [.left, .top],
-            .rightTop: [.right, .top],
-            .leftBottom: [.left, .bottom],
-            .rightBottom: [.right, .bottom]
+    func testAllRegionsAgreeWithHitTestingAndFrameChanges() {
+        let frame = CGRect(x: -890, y: -120, width: 513, height: 337)
+        let rows: [[ResizeTarget]] = [
+            [.leftTop, .top, .rightTop], [.left, .move, .right], [.leftBottom, .bottom, .rightBottom]
         ]
-
-        for target in ResizeTarget.allCases {
-            XCTAssertEqual(target.resizeDirection, expected[target]!)
+        XCTAssertEqual(Set(rows.joined()), Set(ResizeTarget.allCases))
+        for (y, row) in rows.enumerated() {
+            for (x, target) in row.enumerated() {
+                let rect = target.region(in: frame)
+                let point = CGPoint(x: rect.midX, y: rect.midY)
+                XCTAssertEqual(ResizeTarget.from(point: point, frame: frame), target)
+                let changed = target.applying(dx: 7, dy: 9, to: frame)
+                XCTAssertEqual(changed.minX, frame.minX + (x == 0 || target == .move ? 7 : 0))
+                XCTAssertEqual(changed.maxX, frame.maxX + (x == 2 || target == .move ? 7 : 0))
+                XCTAssertEqual(changed.minY, frame.minY + (y == 0 || target == .move ? 9 : 0))
+                XCTAssertEqual(changed.maxY, frame.maxY + (y == 2 || target == .move ? 9 : 0))
+            }
         }
     }
 
@@ -81,28 +83,28 @@ final class ResizeModelTests: XCTestCase {
     }
 
     func testResizesLeftTopUsingIncrementalDelta() {
-        let resized = ResizeModel.resize(frame: frame, direction: [.left, .top], dx: 20, dy: 30)
+        let resized = ResizeTarget.leftTop.applying(dx: 20, dy: 30, to: frame)
 
         XCTAssertEqual(resized, CGRect(x: 120, y: 230, width: 280, height: 270))
     }
 
     func testResizesRightBottomUsingIncrementalDelta() {
-        let resized = ResizeModel.resize(frame: frame, direction: [.right, .bottom], dx: 20, dy: 30)
+        let resized = ResizeTarget.rightBottom.applying(dx: 20, dy: 30, to: frame)
 
         XCTAssertEqual(resized, CGRect(x: 100, y: 200, width: 320, height: 330))
     }
 
     func testResizesHorizontalEdgesWithoutChangingHeight() {
-        let left = ResizeModel.resize(frame: frame, direction: .left, dx: 20, dy: 30)
-        let right = ResizeModel.resize(frame: frame, direction: .right, dx: 20, dy: 30)
+        let left = ResizeTarget.left.applying(dx: 20, dy: 30, to: frame)
+        let right = ResizeTarget.right.applying(dx: 20, dy: 30, to: frame)
 
         XCTAssertEqual(left, CGRect(x: 120, y: 200, width: 280, height: 300))
         XCTAssertEqual(right, CGRect(x: 100, y: 200, width: 320, height: 300))
     }
 
     func testResizesVerticalEdgesWithoutChangingWidth() {
-        let top = ResizeModel.resize(frame: frame, direction: .top, dx: 20, dy: 30)
-        let bottom = ResizeModel.resize(frame: frame, direction: .bottom, dx: 20, dy: 30)
+        let top = ResizeTarget.top.applying(dx: 20, dy: 30, to: frame)
+        let bottom = ResizeTarget.bottom.applying(dx: 20, dy: 30, to: frame)
 
         XCTAssertEqual(top, CGRect(x: 100, y: 230, width: 300, height: 270))
         XCTAssertEqual(bottom, CGRect(x: 100, y: 200, width: 300, height: 330))
@@ -110,7 +112,7 @@ final class ResizeModelTests: XCTestCase {
 
     func testClampsSizeToOneLikeYabai() {
         let smallFrame = CGRect(x: 100, y: 200, width: 20, height: 30)
-        let resized = ResizeModel.resize(frame: smallFrame, direction: [.right, .bottom], dx: -100, dy: -100)
+        let resized = ResizeTarget.rightBottom.applying(dx: -100, dy: -100, to: smallFrame)
 
         XCTAssertEqual(resized.size, CGSize(width: 1, height: 1))
     }

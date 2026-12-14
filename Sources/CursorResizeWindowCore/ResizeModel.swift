@@ -1,119 +1,99 @@
 import CoreGraphics
 
-struct ResizeDirection: OptionSet, Equatable {
-    let rawValue: UInt8
+/// Quartz coordinates, with the origin at the top left.
+struct ResizeTarget: Hashable, CaseIterable {
+    enum Band: Int {
+        case start = -1, middle = 0, end = 1
 
-    static let left = ResizeDirection(rawValue: 1 << 0)
-    static let top = ResizeDirection(rawValue: 1 << 1)
-    static let right = ResizeDirection(rawValue: 1 << 2)
-    static let bottom = ResizeDirection(rawValue: 1 << 3)
+        private static let margin: CGFloat = 3.0 / 8.0
 
-}
-
-enum ResizeTarget: CaseIterable, Equatable {
-    static let middleBandMin: CGFloat = 3.0 / 8.0
-    static let middleBandMax: CGFloat = 5.0 / 8.0
-
-    case move
-    case left
-    case right
-    case top
-    case bottom
-    case leftTop
-    case rightTop
-    case leftBottom
-    case rightBottom
-
-    static func from(point: CGPoint, frame: CGRect) -> ResizeTarget {
-        let u = (point.x - frame.minX) / frame.width
-        let v = (point.y - frame.minY) / frame.height
-        let isInMiddleColumn = middleBandMin...middleBandMax ~= u
-        let isInMiddleRow = middleBandMin...middleBandMax ~= v
-
-        if isInMiddleRow && !isInMiddleColumn {
-            return u < 0.5 ? .left : .right
+        static func at(_ fraction: CGFloat) -> Band {
+            if fraction < margin { return .start }
+            if fraction > 1 - margin { return .end }
+            return .middle
         }
-        if isInMiddleColumn && !isInMiddleRow {
-            return v < 0.5 ? .top : .bottom
-        }
-        if !isInMiddleColumn && !isInMiddleRow {
-            switch (u < 0.5, v < 0.5) {
-            case (true, true):
-                return .leftTop
-            case (false, true):
-                return .rightTop
-            case (true, false):
-                return .leftBottom
-            case (false, false):
-                return .rightBottom
+
+        func range(_ length: CGFloat) -> Range<CGFloat> {
+            let inset = length * Self.margin
+            switch self {
+            case .start: return 0..<inset
+            case .middle: return inset..<(length - inset)
+            case .end: return (length - inset)..<length
             }
         }
 
-        return .move
-    }
-
-    var resizeDirection: ResizeDirection? {
-        switch self {
-        case .move:
-            return nil
-        case .left:
-            return .left
-        case .right:
-            return .right
-        case .top:
-            return .top
-        case .bottom:
-            return .bottom
-        case .leftTop:
-            return [.left, .top]
-        case .rightTop:
-            return [.right, .top]
-        case .leftBottom:
-            return [.left, .bottom]
-        case .rightBottom:
-            return [.right, .bottom]
+        func anchor(min: CGFloat, max: CGFloat, inset: CGFloat, pointer: CGFloat) -> CGFloat {
+            switch self {
+            case .start: return min + inset
+            case .middle: return pointer
+            case .end: return max - inset
+            }
         }
     }
-}
 
-enum ResizeModel {
-    static func resize(frame: CGRect, direction: ResizeDirection, dx: CGFloat, dy: CGFloat) -> CGRect {
-        let xModifier: CGFloat
-        if direction.contains(.left) {
-            xModifier = -1
-        } else if direction.contains(.right) {
-            xModifier = 1
-        } else {
-            xModifier = 0
-        }
+    let column: Band
+    let row: Band
 
-        let yModifier: CGFloat
-        if direction.contains(.top) {
-            yModifier = -1
-        } else if direction.contains(.bottom) {
-            yModifier = 1
-        } else {
-            yModifier = 0
-        }
+    static let leftTop = Self(column: .start, row: .start)
+    static let top = Self(column: .middle, row: .start)
+    static let rightTop = Self(column: .end, row: .start)
+    static let left = Self(column: .start, row: .middle)
+    static let move = Self(column: .middle, row: .middle)
+    static let right = Self(column: .end, row: .middle)
+    static let leftBottom = Self(column: .start, row: .end)
+    static let bottom = Self(column: .middle, row: .end)
+    static let rightBottom = Self(column: .end, row: .end)
 
-        let width = max(1, frame.width + dx * xModifier)
-        let height = max(1, frame.height + dy * yModifier)
-        let x = direction.contains(.left) ? frame.origin.x + frame.width - width : frame.origin.x
-        let y = direction.contains(.top) ? frame.origin.y + frame.height - height : frame.origin.y
+    static let allCases: [Self] = [
+        .leftTop, .top, .rightTop, .left, .move, .right, .leftBottom, .bottom, .rightBottom
+    ]
 
-        return CGRect(x: x, y: y, width: width, height: height)
+    static func from(point: CGPoint, frame: CGRect) -> Self {
+        Self(
+            column: .at((point.x - frame.minX) / frame.width),
+            row: .at((point.y - frame.minY) / frame.height)
+        )
+    }
+
+    func region(in bounds: CGRect) -> CGRect {
+        let x = column.range(bounds.width)
+        let y = row.range(bounds.height)
+        return CGRect(
+            x: bounds.minX + x.lowerBound, y: bounds.minY + y.lowerBound,
+            width: x.upperBound - x.lowerBound, height: y.upperBound - y.lowerBound
+        )
+    }
+
+    func applying(dx: CGFloat, dy: CGFloat, to frame: CGRect) -> CGRect {
+        if self == .move { return frame.offsetBy(dx: dx, dy: dy) }
+        let width = max(1, frame.width + dx * CGFloat(column.rawValue))
+        let height = max(1, frame.height + dy * CGFloat(row.rawValue))
+        return CGRect(
+            x: column == .start ? frame.maxX - width : frame.minX,
+            y: row == .start ? frame.maxY - height : frame.minY,
+            width: width, height: height
+        )
+    }
+
+    var anchorInset: CGFloat {
+        column != .middle && row != .middle ? 5 : 2
+    }
+
+    func lockAxes(of point: CGPoint, at anchor: CGPoint) -> CGPoint {
+        if self == .move { return point }
+        return CGPoint(
+            x: column == .middle ? anchor.x : point.x,
+            y: row == .middle ? anchor.y : point.y
+        )
     }
 }
 
 struct NativeDragMapping: Equatable {
     static let defaultTitleBarYOffset: CGFloat = 3
-
-    private static let edgeInset: CGFloat = 2
-    private static let cornerInset: CGFloat = 5
     private static let windowDisplayInset: CGFloat = 8
 
     let anchor: CGPoint
-    private let target: ResizeTarget
+    let target: ResizeTarget
     private let pointer: CGPoint
     private let offset: CGPoint
 
@@ -126,50 +106,21 @@ struct NativeDragMapping: Equatable {
     ) {
         self.target = target
         self.pointer = pointer
-        switch target {
-        case .move:
+        if target == .move {
             anchor = moveAnchor ?? CGPoint(x: pointer.x, y: frame.minY + titleBarYOffset)
-        case .left:
-            anchor = CGPoint(x: frame.minX + Self.edgeInset, y: pointer.y)
-        case .right:
-            anchor = CGPoint(x: frame.maxX - Self.edgeInset, y: pointer.y)
-        case .top:
-            anchor = CGPoint(x: pointer.x, y: frame.minY + Self.edgeInset)
-        case .bottom:
-            anchor = CGPoint(x: pointer.x, y: frame.maxY - Self.edgeInset)
-        case .leftTop:
+        } else {
+            let inset = target.anchorInset
             anchor = CGPoint(
-                x: frame.minX + Self.cornerInset,
-                y: frame.minY + Self.cornerInset
-            )
-        case .rightTop:
-            anchor = CGPoint(
-                x: frame.maxX - Self.cornerInset,
-                y: frame.minY + Self.cornerInset
-            )
-        case .leftBottom:
-            anchor = CGPoint(
-                x: frame.minX + Self.cornerInset,
-                y: frame.maxY - Self.cornerInset
-            )
-        case .rightBottom:
-            anchor = CGPoint(
-                x: frame.maxX - Self.cornerInset,
-                y: frame.maxY - Self.cornerInset
+                x: target.column.anchor(min: frame.minX, max: frame.maxX, inset: inset, pointer: pointer.x),
+                y: target.row.anchor(min: frame.minY, max: frame.maxY, inset: inset, pointer: pointer.y)
             )
         }
         offset = CGPoint(x: anchor.x - pointer.x, y: anchor.y - pointer.y)
     }
 
     func translate(_ point: CGPoint) -> CGPoint {
-        switch target {
-        case .move, .leftTop, .rightTop, .leftBottom, .rightBottom:
-            return CGPoint(x: point.x + offset.x, y: point.y + offset.y)
-        case .left, .right:
-            return CGPoint(x: point.x + offset.x, y: anchor.y)
-        case .top, .bottom:
-            return CGPoint(x: anchor.x, y: point.y + offset.y)
-        }
+        let translated = CGPoint(x: point.x + offset.x, y: point.y + offset.y)
+        return target.lockAxes(of: translated, at: anchor)
     }
 
     func visiblePointer(for translatedPoint: CGPoint) -> CGPoint {
@@ -188,29 +139,11 @@ struct NativeDragMapping: Equatable {
     }
 
     func constrainWarpedPointer(_ point: CGPoint, to bounds: CGRect) -> CGPoint {
-        let axisLockedPoint: CGPoint
-        switch target {
-        case .move, .leftTop, .rightTop, .leftBottom, .rightBottom:
-            axisLockedPoint = point
-        case .left, .right:
-            axisLockedPoint = CGPoint(x: point.x, y: anchor.y)
-        case .top, .bottom:
-            axisLockedPoint = CGPoint(x: anchor.x, y: point.y)
-        }
-        return constrainResizePointer(axisLockedPoint, to: bounds)
+        constrainResizePointer(target.lockAxes(of: point, at: anchor), to: bounds)
     }
 
     private func constrainResizePointer(_ point: CGPoint, to bounds: CGRect) -> CGPoint {
-        let pointerInset: CGFloat
-        switch target {
-        case .leftTop, .rightTop, .leftBottom, .rightBottom:
-            pointerInset = Self.windowDisplayInset + Self.cornerInset
-        case .left, .right, .top, .bottom:
-            pointerInset = Self.windowDisplayInset + Self.edgeInset
-        case .move:
-            pointerInset = Self.windowDisplayInset
-        }
-
+        let pointerInset = Self.windowDisplayInset + target.anchorInset
         return CGPoint(
             x: min(
                 max(point.x, bounds.minX + pointerInset),
