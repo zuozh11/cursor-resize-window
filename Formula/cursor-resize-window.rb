@@ -1,8 +1,8 @@
 class CursorResizeWindow < Formula
   desc "Resize macOS windows with ctrl-left-drag"
   homepage "https://github.com/zuozh11/cursor-resize-window"
-  url "https://github.com/zuozh11/cursor-resize-window/archive/refs/tags/v0.2.2.tar.gz"
-  sha256 "131a255483846413c1bf01a7efb3278376dd21804bb2f29b8055c6af419284af"
+  url "https://github.com/zuozh11/cursor-resize-window/archive/refs/tags/v0.2.3.tar.gz"
+  sha256 "daed7cc7e3ffc5207e10115ae01152ce3575d92fb54dcfe98afe7029028b4197"
   license "MIT"
 
   depends_on xcode: ["15.0", :build]
