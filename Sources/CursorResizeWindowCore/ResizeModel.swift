@@ -9,7 +9,7 @@ struct ResizeTarget: Equatable, Sendable {
 
         static func at(_ fraction: CGFloat) -> Band {
             if fraction < margin { return .start }
-            if fraction > 1 - margin { return .end }
+            if fraction >= 1 - margin { return .end }
             return .middle
         }
 
