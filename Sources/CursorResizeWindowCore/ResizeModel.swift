@@ -64,7 +64,7 @@ struct DragGeometry {
 
     // Keep fractional travel and size increments until the user reverses.
     private var previous = CGPoint.zero
-    private var requested: CGRect
+    private(set) var requested: CGRect
 
     init(target: ResizeTarget, frame: CGRect, press: CGPoint, displays: [CGRect]) {
         self.target = target

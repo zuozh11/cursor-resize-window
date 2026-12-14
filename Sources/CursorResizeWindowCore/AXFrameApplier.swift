@@ -15,6 +15,7 @@ final class AXFrameApplier: @unchecked Sendable {
     // Mutable geometry and AX references are only used on queue.
     private var geometry: DragGeometry
     private var actual: CGRect
+    private var rejectedPosition = false
     private var nextUpdate = DispatchTime.now()
 
     init?(window: AXWindow, at point: CGPoint, displays: [CGRect]) {
@@ -77,6 +78,8 @@ final class AXFrameApplier: @unchecked Sendable {
     }
 
     private func apply(_ point: CGPoint) -> CGRect? {
+        guard !rejectedPosition else { return nil }
+        let previous = geometry.requested.size
         let next = geometry.destination(at: point, actual: actual)
         guard next != actual else { return actual }
         // AppKit can animate the size change past the subsequent position write.
@@ -91,17 +94,44 @@ final class AXFrameApplier: @unchecked Sendable {
                 AXUIElementSetAttributeValue(app, enhanced, kCFBooleanTrue)
             }
         }
-        var origin = next.origin
-        if target != .move && next.size != actual.size {
-            // The application owns its minimum, maximum and size increments.
-            // Place the moving edges using the accepted size, never the request.
-            guard window.setSize(next.size), let resized = window.frame else { return nil }
-            actual = resized
-            origin = target.anchored(size: resized.size, in: geometry.start).origin
-        }
-        guard origin != actual.origin else { return actual }
-        guard window.setPosition(origin), let frame = window.frame else { return nil }
+        let result = target == .move ? window.setPosition(next.origin) : resize(to: next, from: previous)
+        guard let frame = result else { return nil }
         actual = frame
         return frame
+    }
+
+    private func resize(to next: CGRect, from previous: CGSize) -> CGRect? {
+        // Some apps acknowledge a write before applying it on their next frame.
+        // A stale size also gives a reversal the wrong starting point.
+        func settled(_ result: CGRect?, from before: CGRect) -> CGRect? {
+            guard result == before else { return result }
+            Thread.sleep(forTimeInterval: 1.0 / 60)
+            return window.frame
+        }
+
+        // Skip the extra read while pushing past a known limit. A reversal
+        // crosses the accepted edge and must be checked again.
+        func crosses(_ edge: CGFloat, from old: CGFloat, to new: CGFloat) -> Bool {
+            new != edge && (old - edge) * (new - edge) <= 0
+        }
+        var result = next.size == actual.size ? actual : window.setSize(next.size)
+        if crosses(actual.width, from: previous.width, to: next.width) ||
+            crosses(actual.height, from: previous.height, to: next.height) {
+            result = settled(result, from: actual)
+        }
+        guard let resized = result else { return nil }
+        let origin = target.anchored(size: resized.size, in: geometry.start).origin
+        guard origin != resized.origin else { return resized }
+
+        // Retry a missed position write once. Never undo an external adjustment.
+        let placed = settled(window.setPosition(origin), from: resized)
+        guard placed == resized else { return placed }
+        let retry = window.setPosition(origin)
+        guard retry == resized else { return retry }
+        // A window can advertise writable positions but refuse both attempts.
+        // Restore the previous size once and avoid oscillating for the rest of this drag.
+        rejectedPosition = true
+        guard resized.origin == actual.origin else { return resized }
+        return window.setSize(actual.size)
     }
 }

@@ -45,16 +45,20 @@ extension AXUIElement {
         return app
     }
 
-    func setPosition(_ point: CGPoint) -> Bool {
+    // A timed-out AX message may still take effect. Read back the window even
+    // on failure instead of inferring the result from the setter's status.
+    func setPosition(_ point: CGPoint) -> CGRect? {
         var value = point
-        guard let position = AXValueCreate(.cgPoint, &value) else { return false }
-        return AXUIElementSetAttributeValue(self, kAXPositionAttribute as CFString, position) == .success
+        guard let position = AXValueCreate(.cgPoint, &value) else { return nil }
+        AXUIElementSetAttributeValue(self, kAXPositionAttribute as CFString, position)
+        return frame
     }
 
-    func setSize(_ size: CGSize) -> Bool {
+    func setSize(_ size: CGSize) -> CGRect? {
         var value = size
-        guard let dimensions = AXValueCreate(.cgSize, &value) else { return false }
-        return AXUIElementSetAttributeValue(self, kAXSizeAttribute as CFString, dimensions) == .success
+        guard let dimensions = AXValueCreate(.cgSize, &value) else { return nil }
+        AXUIElementSetAttributeValue(self, kAXSizeAttribute as CFString, dimensions)
+        return frame
     }
 }
 
