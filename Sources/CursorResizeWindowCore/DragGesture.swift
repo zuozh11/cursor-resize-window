@@ -63,13 +63,13 @@ final class InitialMove {
 }
 
 final class AccessibilityDrag {
-    let window: AXUIElement
+    let applier: AXFrameApplier
     private var previousPoint: CGPoint
-    private(set) var frame: CGRect
+    private var frame: CGRect
     private let target: ResizeTarget
 
     init(window: AXUIElement, point: CGPoint, frame: CGRect, target: ResizeTarget) {
-        self.window = window
+        applier = AXFrameApplier(window: window, initialFrame: frame)
         previousPoint = point
         self.frame = frame
         self.target = target

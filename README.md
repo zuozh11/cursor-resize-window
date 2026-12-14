@@ -106,3 +106,11 @@ swift build
 swift test
 swift run cursor-resize-window
 ```
+
+To check rapid consecutive Accessibility resizes, run this from a terminal with Accessibility access. The check opens and closes two temporary test windows and compares their final sizes. It leaves the running service alone.
+
+```sh
+mkdir -p .build
+swiftc -swift-version 6 Sources/CursorResizeWindowCore/AXFrameApplier.swift Tests/Integration/AXResizeCheck.swift -o .build/ax-resize-check
+.build/ax-resize-check
+```

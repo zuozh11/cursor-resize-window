@@ -27,7 +27,6 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
 
     private var eventTap: CFMachPort?
     private var instanceLockFileDescriptor: Int32 = -1
-    private let frameApplier = AXFrameApplier()
     private let titleBarDragSettings = TitleBarDragSettings()
     var gesture = DragGesture.idle
     private var dragFeedbackOverlay: DragFeedbackOverlay?
@@ -161,7 +160,6 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
             gesture = .dragging(route)
             switch route {
             case .accessibility(let state):
-                frameApplier.beginDrag(for: state.window, initialFrame: state.frame)
                 resize(state, to: event.location)
                 return false
             case .native(let state):
@@ -310,7 +308,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
 
     private func resize(_ state: AccessibilityDrag, to point: CGPoint) {
         if let frame = state.update(to: point) {
-            frameApplier.enqueue(window: state.window, frame: frame)
+            state.applier.enqueue(frame)
         }
     }
 
@@ -342,7 +340,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     }
 
     private func finishDrag() {
-        if case .dragging(.accessibility) = gesture { frameApplier.endDrag() }
+        if case .dragging(.accessibility(let state)) = gesture { state.applier.finish() }
         gesture = .idle
         dragFeedbackOverlay?.hide(keepingShadowCursor: shadowCursorController?.isActive == true)
     }
