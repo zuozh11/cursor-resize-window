@@ -185,4 +185,110 @@ final class DragGestureTests: XCTestCase {
         XCTAssertEqual(up.location, CGPoint(x: 410, y: 103))
         guard case .idle = app.gesture else { return XCTFail("Did not finish") }
     }
+
+    func testPressInMotionCarriesQueuedTravelAcrossWarpAndStationaryRelease() throws {
+        let app = WindowResizeApp()
+        let drag = state()
+        let first = try event(.leftMouseDragged, dx: 4)
+        first.location = drag.translate(first.location)
+        drag.didWarpToAnchor()
+        let move = InitialMove(state: drag, drag: first, deadline: .distantFuture)
+        app.gesture = .waiting(move)
+        let queued = try event(.leftMouseDragged, dx: 16)
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: queued) { _ in XCTFail("Early event") })
+        let warped = try event(.leftMouseDragged)
+        warped.location = CGPoint(x: 401, y: 103)
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: warped) { _ in XCTFail("Early event") })
+        let delivery = try signal(move)
+        var sent: [CGPoint] = []
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: delivery) { sent.append($0.location) })
+        XCTAssertEqual(sent, [CGPoint(x: 417, y: 103)])
+        let up = try event(.leftMouseUp)
+        up.location = CGPoint(x: 401, y: 103)
+        XCTAssertTrue(app.handle(.leftMouseUp, event: up) { _ in XCTFail("Unexpected post") })
+        XCTAssertEqual(up.location, CGPoint(x: 417, y: 103))
+        XCTAssertEqual(drag.mapping.visiblePointer(for: up.location), CGPoint(x: 417, y: 300))
+    }
+
+    func testPressInMotionKeepsVerticalTravelAndCanReverseAfterPause() {
+        let drag = state()
+        XCTAssertEqual(drag.translate(CGPoint(x: 409, y: 292)), CGPoint(x: 409, y: 95))
+        drag.didWarpToAnchor()
+        XCTAssertEqual(drag.translate(CGPoint(x: 400, y: 103)), CGPoint(x: 409, y: 95))
+        XCTAssertEqual(drag.translate(CGPoint(x: 397, y: 105)), CGPoint(x: 406, y: 97))
+        XCTAssertEqual(drag.translate(CGPoint(x: 391, y: 111)), drag.mapping.anchor)
+    }
+
+    func testCarriedTravelDoesNotBlockThePhysicalTopEdgeOrStickOnReversal() {
+        let drag = state()
+        _ = drag.translate(CGPoint(x: 420, y: 308))
+        drag.didWarpToAnchor()
+        XCTAssertEqual(drag.translate(CGPoint(x: 401, y: 103)), CGPoint(x: 421, y: 111))
+        XCTAssertEqual(drag.translate(CGPoint(x: 401, y: 0)), CGPoint(x: 421, y: 0))
+        XCTAssertEqual(drag.translate(CGPoint(x: 401, y: 2)), CGPoint(x: 421, y: 2))
+    }
+
+    func testCarriedTravelStopsAtTheScreenBoundaryWithoutADeadZone() {
+        let drag = state()
+        _ = drag.translate(CGPoint(x: 400, y: 270))
+        drag.didWarpToAnchor()
+        XCTAssertEqual(drag.translate(CGPoint(x: 400, y: 10)), CGPoint(x: 400, y: 0))
+        XCTAssertEqual(drag.translate(CGPoint(x: 400, y: 15)), CGPoint(x: 400, y: 5))
+    }
+
+    func testResizeStillUsesAbsoluteEdgeCoordinatesAfterWarp() {
+        let map = NativeDragMapping(pointer: CGPoint(x: 610, y: 300), frame: frame, target: .right)
+        let drag = NativeDragState(windowID: nil, mapping: map, displayBounds: screen, screenBounds: [], frame: frame)
+        _ = drag.translate(CGPoint(x: 630, y: 305))
+        drag.didWarpToAnchor()
+        XCTAssertEqual(drag.translate(CGPoint(x: 711, y: 302)), CGPoint(x: 711, y: 300))
+    }
+
+    func testCarriedTravelSurvivesSharedDisplaySeam() {
+        let mapping = NativeDragMapping(
+            pointer: start, frame: frame, target: .move, moveAnchor: CGPoint(x: 146, y: 116)
+        )
+        let left = screen.offsetBy(dx: -screen.width, dy: 0)
+        let drag = NativeDragState(
+            windowID: 1, mapping: mapping, displayBounds: screen, screenBounds: [screen, left], frame: frame
+        )
+        _ = drag.translate(CGPoint(x: start.x + 12, y: start.y))
+        drag.didWarpToAnchor()
+        XCTAssertEqual(drag.translate(CGPoint(x: 0, y: 116)), CGPoint(x: 12, y: 116))
+        XCTAssertEqual(drag.translate(CGPoint(x: -18, y: 116)), CGPoint(x: -6, y: 116))
+    }
+
+    func testMovingPressPreservesTravelWhenInputBeatsScheduledSignal() throws {
+        let app = WindowResizeApp()
+        let drag = state()
+        let first = try event(.leftMouseDragged, dx: 16)
+        first.location = drag.translate(first.location)
+        drag.didWarpToAnchor()
+        let move = InitialMove(state: drag, drag: first, deadline: .now())
+        app.gesture = .waiting(move)
+        let current = try event(.leftMouseDragged)
+        current.location = CGPoint(x: 401, y: 103)
+        XCTAssertTrue(app.handle(.leftMouseDragged, event: current) { _ in XCTFail("Duplicate drag") })
+        XCTAssertEqual(current.location, CGPoint(x: 417, y: 103))
+        let late = try signal(move)
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: late) { _ in XCTFail("Late signal") })
+    }
+
+    func testMovingPressWithNoFurtherInputStillDeliversBufferedTravel() throws {
+        let app = WindowResizeApp()
+        let drag = state()
+        let first = try event(.leftMouseDragged, dx: 16)
+        first.location = drag.translate(first.location)
+        drag.didWarpToAnchor()
+        let move = InitialMove(state: drag, drag: first, deadline: .distantFuture)
+        app.gesture = .waiting(move)
+        let delivery = try signal(move)
+        var sent: [CGPoint] = []
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: delivery) { sent.append($0.location) })
+        XCTAssertEqual(sent, [CGPoint(x: 416, y: 103)])
+        let up = try event(.leftMouseUp)
+        up.location = drag.mapping.anchor
+        XCTAssertTrue(app.handle(.leftMouseUp, event: up) { _ in XCTFail("Duplicate release") })
+        XCTAssertEqual(up.location, CGPoint(x: 416, y: 103))
+    }
 }

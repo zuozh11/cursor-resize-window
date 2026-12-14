@@ -95,6 +95,7 @@ final class NativeDragState {
     private(set) var previewFrame: CGRect
     private enum PointerSpace { case original, awaitingWarp, warped }
     private var pointerSpace = PointerSpace.original
+    private var moveOffset = CGVector.zero
 
     var isMove: Bool {
         mapping.target == .move
@@ -135,19 +136,52 @@ final class NativeDragState {
             pointerSpace = .warped
         }
         if pointerSpace == .warped {
-            return isMove ? mapping.constrain(point, toAny: screenBounds)
-                          : mapping.constrainWarpedPointer(point, to: displayBounds)
+            guard isMove else { return mapping.constrainWarpedPointer(point, to: displayBounds) }
+            return continueMove(at: point)
         }
-        return isMove ? mapping.translate(point, constrainedToAny: screenBounds)
-                      : mapping.translate(point, constrainedTo: displayBounds)
+        guard isMove else { return mapping.translate(point, constrainedTo: displayBounds) }
+        // Input queued before the warp is still relative to the press. Keep
+        // the latest displacement, not a sum of absolute samples. After the
+        // warp, the hardware reports movement relative to the title bar.
+        let translated = mapping.translate(point, constrainedToAny: screenBounds)
+        moveOffset = CGVector(dx: translated.x - mapping.anchor.x, dy: translated.y - mapping.anchor.y)
+        return translated
+    }
+
+    private func continueMove(at point: CGPoint) -> CGPoint {
+        guard moveOffset != .zero else { return mapping.constrain(point, toAny: screenBounds) }
+
+        // If the physical pointer reaches an outer edge first, let the title
+        // bar reach it too. Shared display edges must not reset the offset.
+        func isOnScreen(_ point: CGPoint) -> Bool {
+            screenBounds.contains { $0.contains(point) }
+        }
+        if moveOffset.dx != 0, !isOnScreen(CGPoint(x: point.x + (moveOffset.dx > 0 ? -1 : 1), y: point.y)) {
+            moveOffset.dx = 0
+        }
+        if moveOffset.dy != 0, !isOnScreen(CGPoint(x: point.x, y: point.y + (moveOffset.dy > 0 ? -1 : 1))) {
+            moveOffset.dy = 0
+        }
+
+        let continued = CGPoint(x: point.x + moveOffset.dx, y: point.y + moveOffset.dy)
+        let bounded = mapping.constrain(continued, toAny: screenBounds)
+        // Drop clipped travel so reversing off the edge is immediate.
+        if bounded != continued {
+            moveOffset = CGVector(dx: bounded.x - point.x, dy: bounded.y - point.y)
+        }
+        return bounded
     }
 
     func warpPointerToAnchor() -> Bool {
         _ = setLocalEventsSuppressionInterval(0)
         guard CGWarpMouseCursorPosition(mapping.anchor) == .success else { return false }
         CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-        pointerSpace = .awaitingWarp
+        didWarpToAnchor()
         return true
+    }
+
+    func didWarpToAnchor() {
+        pointerSpace = .awaitingWarp
     }
 
     func beginPreviewMovement(at point: CGPoint) {
