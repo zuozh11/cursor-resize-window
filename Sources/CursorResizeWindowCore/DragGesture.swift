@@ -77,12 +77,17 @@ final class InitialMove {
         )
     }
 
+    // A posted mouse event moves the system pointer before the HID tap can
+    // discard it. A wake-up must never carry the buffered destination.
+    func deliverySignal() -> CGEvent? {
+        guard let source = CGEventSource(stateID: .privateState) else { return nil }
+        source.userData = marker
+        return CGEvent(source: source)
+    }
+
     func schedule() {
         DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
-            guard let self else { return }
-            let signal = drag.copy() ?? drag
-            signal.setIntegerValueField(.eventSourceUserData, value: marker)
-            signal.post(tap: .cghidEventTap)
+            self?.deliverySignal()?.post(tap: .cghidEventTap)
         }
     }
 }

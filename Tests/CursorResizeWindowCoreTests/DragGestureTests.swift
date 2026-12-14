@@ -25,9 +25,59 @@ final class DragGestureTests: XCTestCase {
     }
 
     private func signal(_ move: InitialMove) throws -> CGEvent {
-        let result = try event(.leftMouseDragged)
-        result.setIntegerValueField(.eventSourceUserData, value: move.marker)
+        let result = try XCTUnwrap(move.deliverySignal())
+        XCTAssertEqual(result.type, .null)
+        XCTAssertEqual(result.getIntegerValueField(.eventSourceUserData), move.marker)
         return result
+    }
+
+    func testMovingPressSendsOneTitleBarDownBeforeBufferedTravelAndRelease() throws {
+        let app = WindowResizeApp()
+        let state = state()
+        let down = try event(.leftMouseDown)
+        down.setIntegerValueField(.mouseEventNumber, value: 43)
+        app.gesture = .pressed(.native(state), down: down)
+        let input = try event(.leftMouseDragged, dx: -90)
+        input.setIntegerValueField(.mouseEventDeltaX, value: -90)
+        var presses: [CGEvent] = []
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: input) { presses.append($0) })
+        XCTAssertEqual(presses.count, 1)
+        let sample = try XCTUnwrap(presses.first)
+        XCTAssertEqual(sample.type, .leftMouseDown)
+        XCTAssertEqual(sample.location, state.mapping.anchor)
+        XCTAssertEqual(sample.getIntegerValueField(.mouseEventNumber), 43)
+        XCTAssertEqual(sample.getIntegerValueField(.mouseEventDeltaX), 0)
+        XCTAssertFalse(sample.flags.contains(.maskControl))
+        guard case .waiting(let move) = app.gesture else { return XCTFail("Missing buffered drag") }
+        XCTAssertEqual(move.drag.type, .leftMouseDragged)
+        XCTAssertEqual(move.drag.location, CGPoint(x: 310, y: 103))
+        XCTAssertFalse(move.drag.flags.contains(.maskControl))
+        XCTAssertEqual(move.drag.getIntegerValueField(.mouseEventDeltaX), -90)
+        let expired = InitialMove(state: state, drag: move.drag, deadline: .now())
+        app.gesture = .waiting(expired)
+        let up = try event(.leftMouseUp, dx: -90)
+        var sent: [CGEvent] = []
+        XCTAssertFalse(app.handle(.leftMouseUp, event: up) { sent.append($0) })
+        XCTAssertEqual(sent.map(\.type), [.leftMouseDragged, .leftMouseUp])
+        XCTAssertEqual(sent.map(\.location), [move.drag.location, move.drag.location])
+        XCTAssertGreaterThan(try XCTUnwrap(sent.first).timestamp, sample.timestamp)
+        XCTAssertGreaterThan(try XCTUnwrap(sent.last).timestamp, move.drag.timestamp)
+        let late = try signal(expired)
+        XCTAssertFalse(app.handle(late.type, event: late) { _ in XCTFail("Duplicate delivery") })
+        guard case .idle = app.gesture else { return XCTFail("Stuck button") }
+    }
+
+    func testWakeUpDoesNotReuseMouseEventOrConsumeUnrelatedNullEvent() throws {
+        let app = WindowResizeApp()
+        let move = try fastMove(dx: -180, deadline: .distantFuture)
+        app.gesture = .waiting(move)
+        _ = try signal(move)
+        XCTAssertEqual(move.drag.type, .leftMouseDragged)
+        XCTAssertFalse(InitialMove.isDelivery(move.drag.getIntegerValueField(.eventSourceUserData)))
+        let wake = try XCTUnwrap(CGEvent(source: nil))
+        XCTAssertEqual(wake.type, .null)
+        XCTAssertTrue(app.handle(wake.type, event: wake) { _ in XCTFail("Unexpected delivery") })
+        guard case .waiting = app.gesture else { return XCTFail("Lost pending movement") }
     }
 
     private func fastMove(dx: CGFloat, deadline: DispatchTime) throws -> InitialMove {
@@ -53,7 +103,7 @@ final class DragGestureTests: XCTestCase {
             app.gesture = .waiting(move)
             var sent: [CGEvent] = []
             let first = try signal(move)
-            XCTAssertFalse(app.handle(.leftMouseDragged, event: first) { sent.append($0) })
+            XCTAssertFalse(app.handle(first.type, event: first) { sent.append($0) })
             let step = try XCTUnwrap(sent.first)
             XCTAssertEqual(sent.count, 1)
             XCTAssertEqual(step.location.y, anchor.y)
@@ -62,11 +112,12 @@ final class DragGestureTests: XCTestCase {
             XCTAssertEqual(step.getIntegerValueField(.mouseEventDeltaX), Int64(step.location.x - anchor.x))
             guard case .waiting(let rest) = app.gesture else { return XCTFail("Lost remaining travel") }
             XCTAssertNotEqual(rest.marker, move.marker)
-            XCTAssertFalse(app.handle(.leftMouseDragged, event: first) { _ in XCTFail("Stale signal") })
+            XCTAssertFalse(app.handle(first.type, event: first) { _ in XCTFail("Stale signal") })
             let second = try signal(rest)
-            XCTAssertFalse(app.handle(.leftMouseDragged, event: second) { sent.append($0) })
+            XCTAssertFalse(app.handle(second.type, event: second) { sent.append($0) })
             XCTAssertEqual(sent.map(\.type), [.leftMouseDragged, .leftMouseDragged])
             XCTAssertEqual(sent.last?.location, CGPoint(x: anchor.x + dx, y: anchor.y))
+            XCTAssertGreaterThan(try XCTUnwrap(sent.last).timestamp, step.timestamp)
             XCTAssertEqual(sent.reduce(0) { $0 + $1.getIntegerValueField(.mouseEventDeltaX) }, Int64(dx))
             let up = try event(.leftMouseUp)
             up.location = anchor
@@ -85,7 +136,7 @@ final class DragGestureTests: XCTestCase {
         XCTAssertEqual(fast.location, CGPoint(x: 244, y: 116))
         guard case .waiting(let rest) = app.gesture else { return XCTFail("Missing catch-up") }
         let stale = try signal(move)
-        XCTAssertFalse(app.handle(.leftMouseDragged, event: stale) { _ in XCTFail("Late timer") })
+        XCTAssertFalse(app.handle(stale.type, event: stale) { _ in XCTFail("Late timer") })
         let reverse = try event(.leftMouseDragged)
         reverse.location = CGPoint(x: 320, y: 122)
         var sent: [CGEvent] = []
@@ -95,7 +146,7 @@ final class DragGestureTests: XCTestCase {
         up.location = CGPoint(x: 320, y: 122)
         if app.handle(.leftMouseUp, event: up, post: { sent.append($0) }) { sent.append(up) }
         let delivery = try signal(rest)
-        XCTAssertFalse(app.handle(.leftMouseDragged, event: delivery) { sent.append($0) })
+        XCTAssertFalse(app.handle(delivery.type, event: delivery) { sent.append($0) })
         XCTAssertEqual(sent.map(\.type), [.leftMouseDragged, .leftMouseUp])
         XCTAssertEqual(sent.map(\.location), Array(repeating: CGPoint(x: 276, y: 122), count: 2))
         XCTAssertEqual(sent.first?.getIntegerValueField(.mouseEventDeltaX), 32)
@@ -110,7 +161,7 @@ final class DragGestureTests: XCTestCase {
         app.gesture = .waiting(move)
         var sent: [CGEvent] = []
         let first = try signal(move)
-        XCTAssertFalse(app.handle(.leftMouseDragged, event: first) { sent.append($0) })
+        XCTAssertFalse(app.handle(first.type, event: first) { sent.append($0) })
         guard case .waiting(let rest) = app.gesture else { return XCTFail("Missing catch-up") }
         let up = try event(.leftMouseUp)
         up.location = move.state.mapping.anchor
@@ -123,7 +174,7 @@ final class DragGestureTests: XCTestCase {
         let next = try fastMove(dx: 8, deadline: .distantFuture)
         app.gesture = .waiting(next)
         for stale in [first, try signal(rest)] {
-            XCTAssertFalse(app.handle(.leftMouseDragged, event: stale) { _ in XCTFail("Stale timer") })
+            XCTAssertFalse(app.handle(stale.type, event: stale) { _ in XCTFail("Stale timer") })
         }
         guard case .waiting(let current) = app.gesture else { return XCTFail("Lost new press") }
         XCTAssertTrue(current === next)
@@ -135,7 +186,7 @@ final class DragGestureTests: XCTestCase {
         app.gesture = .waiting(move)
         let first = try signal(move)
         var sent: [CGPoint] = []
-        XCTAssertFalse(app.handle(.leftMouseDragged, event: first) { sent.append($0.location) })
+        XCTAssertFalse(app.handle(first.type, event: first) { sent.append($0.location) })
         XCTAssertEqual(sent, [CGPoint(x: 243, y: 116)])
         guard case .dragging = app.gesture else { return XCTFail("Extra delay") }
     }
@@ -180,11 +231,11 @@ final class DragGestureTests: XCTestCase {
         let up = try event(.leftMouseUp, dx: 16)
         XCTAssertFalse(app.handle(.leftMouseUp, event: up) { sent.append($0) })
         let late = try event(.leftMouseDragged, dx: 99)
-        XCTAssertFalse(app.handle(.leftMouseDragged, event: late) { sent.append($0) })
+        XCTAssertFalse(app.handle(late.type, event: late) { sent.append($0) })
         XCTAssertTrue(sent.isEmpty)
         let delivery = try signal(move)
         for _ in 0..<2 {
-            XCTAssertFalse(app.handle(.leftMouseDragged, event: delivery) { sent.append($0) })
+            XCTAssertFalse(app.handle(delivery.type, event: delivery) { sent.append($0) })
         }
         XCTAssertEqual(sent.map(\.type), [.leftMouseDragged, .leftMouseUp])
         XCTAssertEqual(sent.map(\.location), [CGPoint(x: 414, y: 103), CGPoint(x: 416, y: 103)])
@@ -216,10 +267,10 @@ final class DragGestureTests: XCTestCase {
             next.drag.location = next.state.mapping.anchor
             app.gesture = .waiting(next)
             let stale = try signal(old)
-            XCTAssertFalse(app.handle(.leftMouseDragged, event: stale) { _ in XCTFail("Stale event") })
+            XCTAssertFalse(app.handle(stale.type, event: stale) { _ in XCTFail("Stale event") })
             let fresh = try signal(next)
             var sent: [CGEventType] = []
-            XCTAssertFalse(app.handle(.leftMouseDragged, event: fresh) { sent.append($0.type) })
+            XCTAssertFalse(app.handle(fresh.type, event: fresh) { sent.append($0.type) })
             XCTAssertEqual(sent, [.leftMouseDragged])
             let up = try event(.leftMouseUp)
             XCTAssertTrue(app.handle(.leftMouseUp, event: up) { _ in XCTFail("Unexpected post") })
@@ -300,7 +351,7 @@ final class DragGestureTests: XCTestCase {
         XCTAssertTrue(app.handle(.leftMouseDragged, event: next) { _ in XCTFail("Duplicate drag") })
         XCTAssertEqual(next.location, CGPoint(x: 408, y: 103))
         let stale = try signal(move)
-        XCTAssertFalse(app.handle(.leftMouseDragged, event: stale) { _ in XCTFail("Late signal") })
+        XCTAssertFalse(app.handle(stale.type, event: stale) { _ in XCTFail("Late signal") })
         let up = try event(.leftMouseUp, dx: 10)
         XCTAssertTrue(app.handle(.leftMouseUp, event: up) { _ in XCTFail("Duplicate release") })
         XCTAssertEqual(up.location, CGPoint(x: 410, y: 103))
@@ -322,7 +373,7 @@ final class DragGestureTests: XCTestCase {
         XCTAssertFalse(app.handle(.leftMouseDragged, event: warped) { _ in XCTFail("Early event") })
         let delivery = try signal(move)
         var sent: [CGPoint] = []
-        XCTAssertFalse(app.handle(.leftMouseDragged, event: delivery) { sent.append($0.location) })
+        XCTAssertFalse(app.handle(delivery.type, event: delivery) { sent.append($0.location) })
         XCTAssertEqual(sent, [CGPoint(x: 417, y: 103)])
         let up = try event(.leftMouseUp)
         up.location = CGPoint(x: 401, y: 103)
@@ -392,7 +443,7 @@ final class DragGestureTests: XCTestCase {
         XCTAssertTrue(app.handle(.leftMouseDragged, event: current) { _ in XCTFail("Duplicate drag") })
         XCTAssertEqual(current.location, CGPoint(x: 417, y: 103))
         let late = try signal(move)
-        XCTAssertFalse(app.handle(.leftMouseDragged, event: late) { _ in XCTFail("Late signal") })
+        XCTAssertFalse(app.handle(late.type, event: late) { _ in XCTFail("Late signal") })
     }
 
     func testMovingPressWithNoFurtherInputStillDeliversBufferedTravel() throws {
@@ -405,7 +456,7 @@ final class DragGestureTests: XCTestCase {
         app.gesture = .waiting(move)
         let delivery = try signal(move)
         var sent: [CGPoint] = []
-        XCTAssertFalse(app.handle(.leftMouseDragged, event: delivery) { sent.append($0.location) })
+        XCTAssertFalse(app.handle(delivery.type, event: delivery) { sent.append($0.location) })
         XCTAssertEqual(sent, [CGPoint(x: 416, y: 103)])
         let up = try event(.leftMouseUp)
         up.location = drag.mapping.anchor

@@ -57,7 +57,8 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         }
 
         let eventMask = [
-            CGEventType.leftMouseDown,
+            CGEventType.null,
+            .leftMouseDown,
             .leftMouseDragged,
             .leftMouseUp,
             .tapDisabledByTimeout,
@@ -128,15 +129,15 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
                   let route = beginDrag(at: event.location) else { return true }
             gesture = .pressed(route, down: down)
             return false
-        case .leftMouseDragged:
+        case .null:
             let marker = event.getIntegerValueField(.eventSourceUserData)
-            if InitialMove.isDelivery(marker) {
-                // A physical sample or a new press may have beaten this signal.
-                if case .waiting(let move) = gesture, move.marker == marker {
-                    deliverInitialMove(move, post: post)
-                }
-                return false
+            guard InitialMove.isDelivery(marker) else { return true }
+            // A physical sample or a new press may have beaten this signal.
+            if case .waiting(let move) = gesture, move.marker == marker {
+                deliverInitialMove(move, post: post)
             }
+            return false
+        case .leftMouseDragged:
             return drag(event, post: post)
         case .leftMouseUp:
             switch gesture {
@@ -148,6 +149,9 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
                 return true
             case .waiting(let move):
                 move.coalesce(event.copy() ?? event)
+                if DispatchTime.now() >= move.deadline {
+                    deliverInitialMove(move, post: post)
+                }
                 return false
             case .dragging(.native(let state)):
                 releaseNative(event, state: state)
@@ -183,18 +187,34 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
                 let location = state.translate(event.location)
                 let anchor = state.mapping.anchor
                 let hidden = shadowCursorController?.begin(at: state.mapping.visiblePointer(for: anchor)) == true
-                if (state.isMove || hidden) && !state.warpPointerToAnchor() {
+                if state.isMove {
+                    guard let sample = event.copy() else {
+                        cancelDrag()
+                        post(down)
+                        return true
+                    }
+                    rewrite(sample, at: location, state: state)
+                    down.flags.remove(.maskControl)
+                    prepareNativeMouseDown(down, at: anchor)
+                    if eventTap != nil && !state.warpPointerToAnchor() { shadowCursorController?.cancel() }
+                    down.timestamp = DispatchTime.now().uptimeNanoseconds
+                    // The original HID press was consumed. Send it once at the
+                    // session boundary, independently of the discarded drag.
+                    if eventTap != nil {
+                        down.post(tap: .cgSessionEventTap)
+                    } else {
+                        post(down)
+                    }
+                    waitForMove(InitialMove(state: state, drag: sample))
+                    return false
+                }
+                if hidden && !state.warpPointerToAnchor() {
                     shadowCursorController?.cancel()
                 }
                 down.flags.remove(.maskControl)
                 prepareNativeMouseDown(down, at: anchor)
                 post(down)
                 rewrite(event, at: location, state: state)
-                if state.isMove {
-                    let move = InitialMove(state: state, drag: event.copy() ?? event)
-                    waitForMove(move)
-                    return false
-                }
                 updateFeedback(state, at: location)
                 return true
             }
@@ -212,6 +232,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
             return false
         case .dragging(.native(let state)):
             rewrite(event, at: state.translate(event.location), state: state)
+            if state.isMove { event.timestamp = DispatchTime.now().uptimeNanoseconds }
             updateFeedback(state, at: event.location)
             return true
         case .dragging(.accessibility(let state)):
@@ -226,6 +247,9 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     }
 
     private func prepareInitialMove(_ move: InitialMove, event: CGEvent) {
+        // Buffered samples can predate the redirected down. Two steps cut
+        // from one sample also need distinct delivery times.
+        event.timestamp = DispatchTime.now().uptimeNanoseconds
         if let continuation = move.prepareDelivery(event) {
             waitForMove(continuation)
         } else {
@@ -395,6 +419,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         event.flags.remove(.maskControl)
         event.setIntegerValueField(.mouseEventClickState, value: 1)
         event.location = state.translate(event.location)
+        if state.isMove { event.timestamp = DispatchTime.now().uptimeNanoseconds }
         shadowCursorController?.finishAfterMouseUp(
             at: state.mapping.visiblePointer(for: event.location),
             restoreDelay: state.isMove ? .milliseconds(20) : nil
