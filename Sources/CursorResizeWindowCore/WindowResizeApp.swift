@@ -118,6 +118,11 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
             if case .waiting(let move) = gesture, move.release != nil {
                 deliverInitialMove(marker: move.marker, post: post)
             }
+            // During delayed cursor restoration, the hardware still points at
+            // the previous title bar but the user is clicking the shadow.
+            if case .idle = gesture, let visible = shadowCursorController?.visiblePoint {
+                event.location = visible
+            }
             cancelDrag()
             guard hasOnlyControlKey(event.flags), let down = event.copy(),
                   let route = beginDrag(at: event.location) else { return true }
@@ -165,6 +170,12 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
                 resize(state, to: event.location)
                 return false
             case .native(let state):
+                if state.isMove, let id = state.windowID,
+                   let current = Self.readWindowFrame(id), !state.rebaseMove(to: current) {
+                    finishDrag()
+                    post(down)
+                    return true
+                }
                 // The first drag was sampled before the physical pointer warp.
                 let location = state.translate(event.location)
                 let anchor = state.mapping.anchor
@@ -188,6 +199,14 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         case .waiting(let move):
             guard move.release == nil else { return false }
             rewrite(event, at: move.state.translate(event.location), state: move.state)
+            // If physical input beats the queued signal, deliver it directly.
+            // The signal can no longer claim this gesture after the transition.
+            if DispatchTime.now() >= move.deadline {
+                gesture = .dragging(.native(move.state))
+                move.state.beginPreviewMovement(at: event.location)
+                updateFeedback(move.state, at: event.location)
+                return true
+            }
             move.coalesce(event.copy() ?? event)
             return false
         case .dragging(.native(let state)):
@@ -202,10 +221,9 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
 
     private func deliverInitialMove(marker: Int64, post: (CGEvent) -> Void) {
         guard let move = gesture.takeInitialMove(marker: marker) else { return }
-        let point = move.drag.location
-        move.state.beginPreviewMovement(at: point)
-        updateFeedback(move.state, at: point)
+        move.state.beginPreviewMovement(at: move.drag.location)
         post(move.drag)
+        updateFeedback(move.state, at: move.drag.location)
         if let up = move.release {
             releaseNative(up, state: move.state)
             post(up)
@@ -213,16 +231,21 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     }
 
     private func beginDrag(at point: CGPoint) -> DragRoute? {
-        guard let window = windowElement(at: point), let frame = frame(of: window),
-              frame.width > 0, frame.height > 0 else { return nil }
+        guard let window = windowElement(at: point), let axFrame = frame(of: window),
+              !axFrame.isEmpty else { return nil }
 
+        let server = windowSnapshot(for: window, axFrame: axFrame, at: point)
+        let frame = server?.frame ?? axFrame
         let target = ResizeTarget.from(point: point, frame: frame)
         let displays = activeScreenBounds(visibleOnly: true)
         let nativeMapping: NativeDragMapping
         if target == .move {
+            let gap = trafficLightAnchor(for: window).map {
+                CGPoint(x: frame.minX + ($0.x - axFrame.minX), y: frame.minY + ($0.y - axFrame.minY))
+            }
             guard let move = NativeDragMapping.move(
                 pointer: point, frame: frame, displays: displays,
-                gap: trafficLightAnchor(for: window), fallbackOffset: titleBarYOffset(for: window),
+                gap: gap, fallbackOffset: titleBarYOffset(for: window),
                 isBackground: { self.isWindowBackground(at: $0, of: window) }
             ) else { return nil }
             nativeMapping = move
@@ -231,7 +254,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         }
         if let displayBounds = nativeMapping.clickableDisplay(in: displays) {
             let state = NativeDragState(
-                windowID: windowServerID(for: window, frame: frame),
+                windowID: server?.id,
                 mapping: nativeMapping,
                 displayBounds: displayBounds,
                 screenBounds: target == .move ? activeScreenBounds(visibleOnly: false) : [],
@@ -311,6 +334,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
 
     private func rewrite(_ event: CGEvent, at point: CGPoint, state: NativeDragState) {
         event.flags.remove(.maskControl)
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
         event.location = point
         shadowCursorController?.update(at: state.mapping.visiblePointer(for: point))
     }
@@ -323,20 +347,21 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
             return
         }
         guard previewTask == nil else { return }
-        // Sample only the selected window, outside the HID callback. A snapped
-        // window can restore its old size even with the pointer held still.
-        previewTask = Task.detached(priority: .userInitiated) { [weak self] in
+        // Keep Window Server reads on the same actor as panel commits, but
+        // outside the HID callback. Concurrent reads can stall AppKit commits.
+        // Tiling can change the frame even when the pointer pauses.
+        previewTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 if let frame = Self.readWindowFrame(id) {
-                    await self?.displayPreview(frame, for: id)
+                    self?.displayPreview(frame, for: id)
                 }
-                do { try await Task.sleep(for: .milliseconds(16)) }
+                do { try await Task.sleep(for: .milliseconds(8)) }
                 catch { return }
             }
         }
     }
 
-    private nonisolated static func readWindowFrame(_ id: CGWindowID) -> CGRect? {
+    private static func readWindowFrame(_ id: CGWindowID) -> CGRect? {
         guard let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
               (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id else { return nil }
         return windowBounds(info)
@@ -350,6 +375,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
 
     private func releaseNative(_ event: CGEvent, state: NativeDragState) {
         event.flags.remove(.maskControl)
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
         event.location = state.translate(event.location)
         shadowCursorController?.finishAfterMouseUp(
             at: state.mapping.visiblePointer(for: event.location),
@@ -431,15 +457,26 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func windowServerID(for window: AXUIElement, frame: CGRect) -> CGWindowID? {
+    private func windowSnapshot(
+        for window: AXUIElement, axFrame: CGRect, at point: CGPoint
+    ) -> (id: CGWindowID, frame: CGRect)? {
         var pid: pid_t = 0
         guard AXUIElementGetPid(window, &pid) == .success,
               let windows = CGWindowListCopyWindowInfo(
                 [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
               ) as? [[String: Any]] else { return nil }
-        return windows.first {
-            windowOwnerPID($0) == pid && windowLayer($0) == 0 && Self.windowBounds($0) == frame
-        }.flatMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
+        // While a window is settling, AX can report the destination before
+        // Window Server gets there. Only accept an unambiguous same-app hit.
+        var candidate: (CGWindowID, CGRect)?
+        var ambiguous = false
+        for item in windows where windowOwnerPID(item) == pid && windowLayer(item) == 0 {
+            guard let bounds = Self.windowBounds(item), bounds.contains(point),
+                  let id = (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
+            if bounds == axFrame { return (id, bounds) }
+            if candidate != nil { ambiguous = true }
+            candidate = (id, bounds)
+        }
+        return ambiguous ? nil : candidate
     }
 
     private func windowOwnerPIDFromWindowServer(at point: CGPoint) -> pid_t? {
@@ -477,7 +514,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         return ownerPID
     }
 
-    private nonisolated static func windowBounds(_ windowInfo: [String: Any]) -> CGRect? {
+    private static func windowBounds(_ windowInfo: [String: Any]) -> CGRect? {
         guard let boundsDictionary = windowInfo[kCGWindowBounds as String] else {
             return nil
         }

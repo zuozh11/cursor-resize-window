@@ -18,6 +18,8 @@ final class ShadowCursorController {
     private var session: Session?
     private var nextSessionID: UInt64 = 0
 
+    var visiblePoint: CGPoint? { session?.visiblePoint }
+
     var isActive: Bool {
         session != nil
     }

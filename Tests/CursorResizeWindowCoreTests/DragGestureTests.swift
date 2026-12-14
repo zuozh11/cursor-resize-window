@@ -47,7 +47,10 @@ final class DragGestureTests: XCTestCase {
 
     func testBufferedMoveDeliversLatestDragThenQuickReleaseExactlyOnce() throws {
         let app = WindowResizeApp()
-        let move = InitialMove(state: state(), drag: try event(.leftMouseDragged))
+        let first = try event(.leftMouseDragged)
+        first.flags = []
+        first.location = CGPoint(x: 403, y: 103)
+        let move = InitialMove(state: state(), drag: first, deadline: .distantFuture)
         app.gesture = .waiting(move)
         var sent: [CGEvent] = []
         for dx in [CGFloat(8), 14] {
@@ -133,5 +136,53 @@ final class DragGestureTests: XCTestCase {
         XCTAssertNil(drag.update(to: CGPoint(x: 400, y: 490)))
         XCTAssertEqual(drag.update(to: CGPoint(x: 430, y: 501)), CGRect(x: 130, y: 100, width: 570, height: 400))
         XCTAssertEqual(drag.update(to: CGPoint(x: 420, y: 400)), CGRect(x: 120, y: 100, width: 580, height: 400))
+    }
+
+    func testRepeatedNativeDragDoesNotBecomeTitleBarDoubleClick() throws {
+        let app = WindowResizeApp()
+        app.gesture = .dragging(.native(state()))
+        for type in [CGEventType.leftMouseDragged, .leftMouseUp] {
+            let second = try event(type)
+            second.setIntegerValueField(.mouseEventClickState, value: 2)
+            XCTAssertTrue(app.handle(type, event: second) { _ in XCTFail("Unexpected post") })
+            XCTAssertEqual(second.getIntegerValueField(.mouseEventClickState), 1)
+        }
+    }
+
+    func testOrdinaryControlDoubleClickStaysDoubleClick() throws {
+        let app = WindowResizeApp()
+        let down = try event(.leftMouseDown)
+        let up = try event(.leftMouseUp)
+        for sample in [down, up] { sample.setIntegerValueField(.mouseEventClickState, value: 2) }
+        app.gesture = .pressed(.native(state()), down: down)
+        var counts: [Int64] = []
+        XCTAssertTrue(app.handle(.leftMouseUp, event: up) { counts.append($0.getIntegerValueField(.mouseEventClickState)) })
+        XCTAssertEqual(counts, [2])
+        XCTAssertEqual(up.getIntegerValueField(.mouseEventClickState), 2)
+    }
+
+    func testRegrabRebasesTheButtonGapWithoutMovingTheVisiblePointer() {
+        let mapping = NativeDragMapping(pointer: start, frame: frame, target: .move, moveAnchor: CGPoint(x: 146, y: 116))
+        let drag = NativeDragState(windowID: 1, mapping: mapping, displayBounds: screen, screenBounds: [screen], frame: frame)
+        XCTAssertTrue(drag.rebaseMove(to: frame.offsetBy(dx: 36, dy: 12)))
+        XCTAssertEqual(drag.mapping.anchor, CGPoint(x: 182, y: 128))
+        XCTAssertEqual(drag.mapping.visiblePointer(for: drag.mapping.anchor), start)
+        XCTAssertFalse(drag.rebaseMove(to: frame.offsetBy(dx: -200, dy: 0)))
+        XCTAssertEqual(drag.mapping.anchor, CGPoint(x: 182, y: 128))
+    }
+
+    func testRealInputAfterDeadlineWinsOverLateDeliverySignal() throws {
+        let app = WindowResizeApp()
+        let move = InitialMove(state: state(), drag: try event(.leftMouseDragged), deadline: .now())
+        app.gesture = .waiting(move)
+        let next = try event(.leftMouseDragged, dx: 8)
+        XCTAssertTrue(app.handle(.leftMouseDragged, event: next) { _ in XCTFail("Duplicate drag") })
+        XCTAssertEqual(next.location, CGPoint(x: 408, y: 103))
+        let stale = try signal(move)
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: stale) { _ in XCTFail("Late signal") })
+        let up = try event(.leftMouseUp, dx: 10)
+        XCTAssertTrue(app.handle(.leftMouseUp, event: up) { _ in XCTFail("Duplicate release") })
+        XCTAssertEqual(up.location, CGPoint(x: 410, y: 103))
+        guard case .idle = app.gesture else { return XCTFail("Did not finish") }
     }
 }

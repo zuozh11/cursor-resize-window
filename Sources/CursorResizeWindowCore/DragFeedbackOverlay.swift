@@ -51,6 +51,7 @@ final class DragFeedbackOverlay {
 
         cursorPanel = Self.makePanel(frame: .zero)
         cursorImageView = NSImageView(frame: .zero)
+        cursorImageView.imageScaling = .scaleNone
         cursorPanel.contentView = cursorImageView
 
         regionPanel = Self.makePanel(frame: .zero)
@@ -71,15 +72,10 @@ final class DragFeedbackOverlay {
             return
         }
 
-        dotPanel.setFrame(
-            NSRect(
-                x: point.x - Self.dotSize / 2,
-                y: appKitPoint.y - Self.dotSize / 2,
-                width: Self.dotSize,
-                height: Self.dotSize
-            ),
-            display: false
-        )
+        dotPanel.setFrameOrigin(NSPoint(
+            x: point.x - Self.dotSize / 2,
+            y: appKitPoint.y - Self.dotSize / 2
+        ))
 
         if !dotPanel.isVisible {
             dotPanel.orderFrontRegardless()
@@ -92,18 +88,14 @@ final class DragFeedbackOverlay {
             return
         }
 
-        cursorImageView.image = image
-        cursorImageView.imageScaling = .scaleNone
-        cursorImageView.frame = NSRect(origin: .zero, size: image.size)
-        cursorPanel.setFrame(
-            NSRect(
-                x: point.x - hotSpot.x,
-                y: appKitPoint.y - image.size.height + hotSpot.y,
-                width: image.size.width,
-                height: image.size.height
-            ),
-            display: false
-        )
+        if cursorImageView.image !== image {
+            cursorImageView.image = image
+            cursorPanel.setContentSize(image.size)
+        }
+        cursorPanel.setFrameOrigin(NSPoint(
+            x: point.x - hotSpot.x,
+            y: appKitPoint.y - image.size.height + hotSpot.y
+        ))
 
         if !cursorPanel.isVisible {
             cursorPanel.orderFrontRegardless()
@@ -139,7 +131,11 @@ final class DragFeedbackOverlay {
             return
         }
 
-        regionPanel.setFrame(regionFrame, display: true)
+        if regionPanel.frame.size == regionFrame.size {
+            regionPanel.setFrameOrigin(regionFrame.origin)
+        } else {
+            regionPanel.setFrame(regionFrame, display: false)
+        }
     }
 
     private func appKitFrame(from frame: CGRect) -> NSRect? {

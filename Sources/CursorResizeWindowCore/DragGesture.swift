@@ -29,13 +29,15 @@ final class InitialMove {
 
     let marker: Int64
     let state: NativeDragState
+    let deadline: DispatchTime
     private(set) var drag: CGEvent
     private(set) var release: CGEvent?
 
-    init(state: NativeDragState, drag: CGEvent) {
+    init(state: NativeDragState, drag: CGEvent, deadline: DispatchTime = .now() + .milliseconds(10)) {
         Self.sequence &+= 1
         marker = Self.prefix | Int64(Self.sequence)
         self.state = state
+        self.deadline = deadline
         self.drag = drag
     }
 
@@ -53,7 +55,7 @@ final class InitialMove {
     }
 
     func schedule() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
             guard let self else { return }
             let signal = drag.copy() ?? drag
             signal.setIntegerValueField(.eventSourceUserData, value: marker)
@@ -86,7 +88,7 @@ final class AccessibilityDrag {
 
 final class NativeDragState {
     let windowID: CGWindowID?
-    let mapping: NativeDragMapping
+    private(set) var mapping: NativeDragMapping
     private let displayBounds: CGRect
     private let screenBounds: [CGRect]
     private var synthesizedPointer: CGPoint
@@ -111,6 +113,21 @@ final class NativeDragState {
         self.screenBounds = screenBounds
         synthesizedPointer = mapping.anchor
         previewFrame = frame
+    }
+
+    /// Recheck only before native mouse-down. Never replay a press after dispatch.
+    func rebaseMove(to frame: CGRect) -> Bool {
+        guard isMove, frame != previewFrame else { return true }
+        let start = mapping.visiblePointer(for: mapping.anchor)
+        let anchor = CGPoint(
+            x: frame.minX + (mapping.anchor.x - previewFrame.minX),
+            y: frame.minY + (mapping.anchor.y - previewFrame.minY)
+        )
+        guard frame.contains(anchor), displayBounds.contains(anchor), frame.contains(start) else { return false }
+        mapping = NativeDragMapping(pointer: start, frame: frame, target: .move, moveAnchor: anchor)
+        synthesizedPointer = anchor
+        previewFrame = frame
+        return true
     }
 
     func translate(_ point: CGPoint) -> CGPoint {
