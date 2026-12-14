@@ -85,13 +85,12 @@ final class AccessibilityDrag {
 }
 
 final class NativeDragState {
-    let windowID: CGWindowID?
-    private(set) var awaitingWindowMovement: Bool
+    private(set) var pendingWindowID: CGWindowID?
     let mapping: NativeDragMapping
     private let displayBounds: CGRect
     private let screenBounds: [CGRect]
     private var synthesizedPointer: CGPoint
-    private var previewFrame: CGRect
+    private(set) var previewFrame: CGRect
     private enum PointerSpace { case original, awaitingWarp, warped }
     private var pointerSpace = PointerSpace.original
 
@@ -106,8 +105,7 @@ final class NativeDragState {
         screenBounds: [CGRect],
         frame: CGRect
     ) {
-        self.windowID = windowID
-        awaitingWindowMovement = mapping.target == .move && windowID != nil
+        pendingWindowID = windowID
         self.mapping = mapping
         self.displayBounds = displayBounds
         self.screenBounds = screenBounds
@@ -140,13 +138,13 @@ final class NativeDragState {
     }
 
     func observeInitialWindowFrame(_ actualFrame: CGRect) {
-        guard awaitingWindowMovement, actualFrame != previewFrame else { return }
+        guard pendingWindowID != nil, actualFrame != previewFrame else { return }
         previewFrame = actualFrame
-        awaitingWindowMovement = false
+        pendingWindowID = nil
     }
 
     func updatePreviewFrame(for nextSynthesizedPointer: CGPoint) -> CGRect {
-        if awaitingWindowMovement {
+        if pendingWindowID != nil {
             synthesizedPointer = nextSynthesizedPointer
             return previewFrame
         }

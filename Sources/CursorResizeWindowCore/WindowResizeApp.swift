@@ -229,7 +229,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         }
         if let displayBounds = nativeMapping.clickableDisplay(in: displays) {
             let state = NativeDragState(
-                windowID: target == .move ? windowServerID(for: window, frame: frame) : nil,
+                windowID: windowServerID(for: window, frame: frame),
                 mapping: nativeMapping,
                 displayBounds: displayBounds,
                 screenBounds: target == .move ? activeScreenBounds(visibleOnly: false) : [],
@@ -314,8 +314,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     }
 
     private func updateFeedback(_ state: NativeDragState, at point: CGPoint) {
-        if state.awaitingWindowMovement,
-           let id = state.windowID,
+        if let id = state.pendingWindowID,
            let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
            let actualFrame = windowBounds(info) {
             state.observeInitialWindowFrame(actualFrame)

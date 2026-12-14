@@ -39,11 +39,11 @@ final class WindowResizeAppTests: XCTestCase {
         XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 430, y: 120)), initial)
         state.observeInitialWindowFrame(initial)
         XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 460, y: 135)), initial)
-        XCTAssertTrue(state.awaitingWindowMovement)
+        XCTAssertNotNil(state.pendingWindowID)
 
         let actual = initial.offsetBy(dx: 5, dy: 4)
         state.observeInitialWindowFrame(actual)
-        XCTAssertFalse(state.awaitingWindowMovement)
+        XCTAssertNil(state.pendingWindowID)
         XCTAssertEqual(
             state.updatePreviewFrame(for: CGPoint(x: 470, y: 140)),
             actual.offsetBy(dx: 10, dy: 5)
@@ -53,5 +53,28 @@ final class WindowResizeAppTests: XCTestCase {
             state.updatePreviewFrame(for: CGPoint(x: 480, y: 145)),
             actual.offsetBy(dx: 20, dy: 10)
         )
+    }
+
+    func testResizePreviewCalibratesOnceWhenAppConsumesTheFirstDrag() {
+        let frame = CGRect(x: 100, y: 100, width: 340, height: 262)
+        let mapping = NativeDragMapping(pointer: CGPoint(x: 400, y: 200), frame: frame, target: .right)
+        let state = NativeDragState(
+            windowID: 9, mapping: mapping,
+            displayBounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            screenBounds: [], frame: frame
+        )
+        func drag(_ dx: CGFloat) -> CGRect {
+            state.updatePreviewFrame(for: CGPoint(x: mapping.anchor.x + dx, y: mapping.anchor.y))
+        }
+        // Window Server consumed the first 11 points to initiate the resize.
+        XCTAssertEqual(drag(11), frame)
+        state.observeInitialWindowFrame(frame)
+        XCTAssertEqual(drag(19), frame)
+        let observed = CGRect(x: 100, y: 100, width: 348, height: 262)
+        state.observeInitialWindowFrame(observed)
+        XCTAssertEqual(drag(32), CGRect(x: 100, y: 100, width: 361, height: 262))
+        XCTAssertNil(state.pendingWindowID)
+        state.observeInitialWindowFrame(frame)
+        XCTAssertEqual(drag(33).width, 362)
     }
 }
