@@ -143,17 +143,14 @@ struct NativeDragMapping: Equatable {
     }
 
     private func constrainResizePointer(_ point: CGPoint, to bounds: CGRect) -> CGPoint {
-        let pointerInset = Self.windowDisplayInset + target.anchorInset
-        return CGPoint(
-            x: min(
-                max(point.x, bounds.minX + pointerInset),
-                bounds.maxX - pointerInset
-            ),
-            y: min(
-                max(point.y, bounds.minY + pointerInset),
-                bounds.maxY - pointerInset
-            )
-        )
+        // A window can start closer than 8 pt to an edge. Include its starting
+        // anchor on each axis so the first event never snaps it backwards.
+        let inset = Self.windowDisplayInset + target.anchorInset
+        let left = min(anchor.x, bounds.minX + inset)
+        let right = max(anchor.x, bounds.maxX - inset)
+        let top = min(anchor.y, bounds.minY + inset)
+        let bottom = max(anchor.y, bounds.maxY - inset)
+        return CGPoint(x: min(max(point.x, left), right), y: min(max(point.y, top), bottom))
     }
 
     func translate(_ point: CGPoint, constrainedToAny bounds: [CGRect]) -> CGPoint {
