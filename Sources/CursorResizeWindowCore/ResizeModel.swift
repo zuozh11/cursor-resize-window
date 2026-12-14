@@ -118,6 +118,23 @@ struct NativeDragMapping: Equatable {
         offset = CGPoint(x: anchor.x - pointer.x, y: anchor.y - pointer.y)
     }
 
+    /// Try a different title-bar location only before sending mouse-down.
+    /// A known but off-screen gap needs a verified background on the same window.
+    static func move(
+        pointer: CGPoint, frame: CGRect, displays: [CGRect], gap: CGPoint?,
+        fallbackOffset: @autoclosure () -> CGFloat,
+        isBackground: (CGPoint) -> Bool
+    ) -> Self? {
+        if let gap, frame.contains(gap) {
+            let preferred = Self(pointer: pointer, frame: frame, target: .move, moveAnchor: gap)
+            if preferred.isClickable(in: displays) { return preferred }
+        }
+        let fallback = Self(pointer: pointer, frame: frame, target: .move, titleBarYOffset: fallbackOffset())
+        guard frame.contains(fallback.anchor), fallback.isClickable(in: displays),
+              gap == nil || isBackground(fallback.anchor) else { return nil }
+        return fallback
+    }
+
     func translate(_ point: CGPoint) -> CGPoint {
         let translated = CGPoint(x: point.x + offset.x, y: point.y + offset.y)
         return target.lockAxes(of: translated, at: anchor)

@@ -215,21 +215,24 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
               frame.width > 0, frame.height > 0 else { return nil }
 
         let target = ResizeTarget.from(point: point, frame: frame)
-        let nativeMapping = NativeDragMapping(
-            pointer: point,
-            frame: frame,
-            target: target,
-            titleBarYOffset: target == .move
-                ? titleBarYOffset(for: window)
-                : NativeDragMapping.defaultTitleBarYOffset,
-            moveAnchor: target == .move ? trafficLightAnchor(for: window) : nil
-        )
-        if let displayBounds = nativeMapping.clickableDisplay(in: activeDisplayBounds()) {
+        let displays = activeScreenBounds(visibleOnly: true)
+        let nativeMapping: NativeDragMapping
+        if target == .move {
+            guard let move = NativeDragMapping.move(
+                pointer: point, frame: frame, displays: displays,
+                gap: trafficLightAnchor(for: window), fallbackOffset: titleBarYOffset(for: window),
+                isBackground: { self.isWindowBackground(at: $0, of: window) }
+            ) else { return nil }
+            nativeMapping = move
+        } else {
+            nativeMapping = NativeDragMapping(pointer: point, frame: frame, target: target)
+        }
+        if let displayBounds = nativeMapping.clickableDisplay(in: displays) {
             let state = NativeDragState(
                 windowID: target == .move ? windowServerID(for: window, frame: frame) : nil,
                 mapping: nativeMapping,
                 displayBounds: displayBounds,
-                screenBounds: target == .move ? activeScreenBounds() : [],
+                screenBounds: target == .move ? activeScreenBounds(visibleOnly: false) : [],
                 frame: frame
             )
             activateApplicationIfNeeded(for: window)
@@ -278,14 +281,6 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
 
         let bundleIdentifier = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
         return titleBarDragSettings.yOffset(for: bundleIdentifier)
-    }
-
-    private func activeDisplayBounds() -> [CGRect] {
-        activeScreenBounds(visibleOnly: true)
-    }
-
-    private func activeScreenBounds() -> [CGRect] {
-        activeScreenBounds(visibleOnly: false)
     }
 
     private func activeScreenBounds(visibleOnly: Bool) -> [CGRect] {
@@ -363,17 +358,26 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         _ = NSRunningApplication(processIdentifier: pid)?.activate()
     }
 
-    private func windowElement(at point: CGPoint) -> AXUIElement? {
-        let systemElement = AXUIElementCreateSystemWide()
+    private func element(at point: CGPoint) -> AXUIElement? {
         var element: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(
+            AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &element
+        ) == .success else { return nil }
+        return element
+    }
 
-        if AXUIElementCopyElementAtPosition(systemElement, Float(point.x), Float(point.y), &element) == .success,
-           let element,
-           let window = enclosingWindow(for: element)
-        {
+    private func isWindowBackground(at point: CGPoint, of window: AXUIElement) -> Bool {
+        guard let hit = element(at: point),
+              let role = stringAttribute(hit, kAXRoleAttribute),
+              [kAXWindowRole, kAXGroupRole, kAXToolbarRole, "AXTitleBar"].contains(role),
+              let owner = enclosingWindow(for: hit) else { return false }
+        return CFEqual(owner, window)
+    }
+
+    private func windowElement(at point: CGPoint) -> AXUIElement? {
+        if let hit = element(at: point), let window = enclosingWindow(for: hit) {
             return window
         }
-
         return windowFromWindowServer(at: point)
     }
 
@@ -469,7 +473,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
 
             var parent: CFTypeRef?
             guard AXUIElementCopyAttributeValue(candidate, kAXParentAttribute as CFString, &parent) == .success,
-                  let parent
+                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID()
             else {
                 return nil
             }
@@ -495,7 +499,9 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
             AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionRef) == .success,
             AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
             let positionRef,
-            let sizeRef
+            let sizeRef,
+            CFGetTypeID(positionRef) == AXValueGetTypeID(),
+            CFGetTypeID(sizeRef) == AXValueGetTypeID()
         else {
             return nil
         }

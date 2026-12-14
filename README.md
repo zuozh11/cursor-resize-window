@@ -45,7 +45,7 @@ The shadow cursor follows the pointer size in System Settings > Accessibility > 
 
 The middle quarter of each axis forms a cross-shaped region: the left and right arms resize width, while the top and bottom arms resize height. The four outer corner regions resize both axes. Dragging from the center intersection moves the window freely in any direction.
 
-The utility redirects the drag to the selected macOS resize edge, corner, or title bar so Window Server performs the operation whenever that target is in the same display's visible area as the pointer. Native resizing normally leaves 8 points between the window edge and the display’s visible boundary. If an edge starts closer, that initial gap becomes its limit for this gesture. For example, a flush window can shrink by a single point without first jumping inward by 8 points. Center movement stays within the connected screens without additional edge insets, allowing the simulated pointer to reach the screen top. If a resize target is outside the visible area or on another display, it falls back to updating the window frame through the Accessibility API. Moving is native-only, so a center drag is left untouched when its title-bar target is not clickable on the pointer's display.
+The utility redirects the drag to the selected macOS resize edge, corner, or title bar so Window Server performs the operation whenever that target is in the same display's visible area as the pointer. Native resizing normally leaves 8 points between the window edge and the display’s visible boundary. If an edge starts closer, that initial gap becomes its limit for this gesture. For example, a flush window can shrink by a single point without first jumping inward by 8 points. Center movement stays within the connected screens without additional edge insets, allowing the simulated pointer to reach the screen top. If a resize target is outside the visible area or on another display, it falls back to updating the window frame through the Accessibility API. Moving is native-only. If neither title-bar location is usable on the pointer’s display, the original gesture passes through.
 
 Shadow cursor mode dynamically uses private macOS Window Server symbols to let this background utility hide the real cursor during native movement and resizing. If those symbols are unavailable or cursor hiding fails, movement safely falls back to the visible system-cursor warp behavior and resizing keeps its original event translation. Because these private symbols are not API-stable, a future macOS release may disable shadow cursor mode without notice.
 
@@ -55,7 +55,9 @@ Center dragging waits 20 ms after the simulated mouse-down before sending the fi
 
 Center movement starts the native drag at the midpoint of the gap between the yellow and green window buttons, vertically centered within their shared height. Button positions come from Accessibility's window minimize-button and zoom-button attributes. The red dot shows the selected target; this point is not guaranteed to be draggable in every app.
 
-When either button position is unavailable or there is no valid gap between them, movement uses the original mouse-down X coordinate and a default offset of 3 points below the window's top edge. Per-app title-bar offsets configure this fallback only.
+When either button position is unavailable or there is no valid gap between them, movement uses the original mouse-down X coordinate and a default offset of 3 points below the window's top edge. If a known gap is off the pointer’s display or outside its visible area, the same fallback is considered only when Accessibility identifies a background element belonging to the original window. An exposed button, tab or different window will not be clicked in that case. The check happens before mouse-down, and the utility never retries a click after delivery.
+
+Per-app title-bar offsets configure this fallback only.
 
 Set an override using the app's bundle identifier. For example, to try a 2-point offset for Chrome:
 
@@ -64,7 +66,7 @@ defaults write com.zuozhi.cursor-resize-window TitleBarYOffsets -dict-add com.go
 brew services restart zuozh11/tap/cursor-resize-window
 ```
 
-Run the same command with another bundle identifier to add an app without replacing existing overrides. Offsets are in macOS points (pt), limited to 0–15. Apps without a numeric override use 3 pt. Settings load when the utility starts; restart a foreground instance after changing them as well. Overrides affect only center movement when the button gap cannot be determined.
+Run the same command with another bundle identifier to add an app without replacing existing overrides. Offsets are in macOS points (pt), limited to 0–15. Apps without a numeric override use 3 pt. Settings load when the utility starts; restart a foreground instance after changing them as well. Overrides affect only center movement when the button gap cannot be used.
 
 To clear all overrides and return to the 3-point default:
 

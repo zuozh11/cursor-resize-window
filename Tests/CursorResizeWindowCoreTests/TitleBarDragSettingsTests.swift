@@ -62,4 +62,59 @@ final class TitleBarDragSettingsTests: XCTestCase {
             )
         }
     }
+
+    func testVisibleGapSkipsFallbackAndHitTest() {
+        let frame = CGRect(x: 100, y: 100, width: 600, height: 400)
+        let gap = CGPoint(x: 142, y: 120)
+        func offset() -> CGFloat {
+            XCTFail("Offset should only be read on fallback")
+            return 3
+        }
+        let mapping = NativeDragMapping.move(
+            pointer: CGPoint(x: 400, y: 300), frame: frame, displays: [frame],
+            gap: gap, fallbackOffset: offset(), isBackground: { _ in XCTFail("Unexpected hit test"); return false }
+        )
+        XCTAssertEqual(mapping?.anchor, gap)
+    }
+
+    func testOffScreenGapUsesVerifiedSameWindowFallback() {
+        let frame = CGRect(x: -120, y: 50, width: 800, height: 400)
+        let pointer = CGPoint(x: 280, y: 250)
+        let gap = CGPoint(x: -80, y: 70)
+        let displays = [
+            CGRect(x: -1000, y: 0, width: 1000, height: 800),
+            CGRect(x: 0, y: 0, width: 1000, height: 800)
+        ]
+        for safe in [true, false] {
+            let mapping = NativeDragMapping.move(
+                pointer: pointer, frame: frame, displays: displays, gap: gap, fallbackOffset: 3,
+                isBackground: { point in
+                    XCTAssertEqual(point, CGPoint(x: 280, y: 53))
+                    return safe
+                }
+            )
+            XCTAssertEqual(mapping?.anchor, safe ? CGPoint(x: 280, y: 53) : nil)
+            if let mapping { XCTAssertEqual(mapping.visiblePointer(for: mapping.anchor), pointer) }
+        }
+    }
+
+    func testBothTitleBarLocationsOutsideVisibleScreenPassThrough() {
+        let mapping = NativeDragMapping.move(
+            pointer: CGPoint(x: 400, y: 120), frame: CGRect(x: 100, y: -80, width: 600, height: 400),
+            displays: [CGRect(x: 0, y: 0, width: 1000, height: 800)],
+            gap: CGPoint(x: 140, y: -60), fallbackOffset: 3,
+            isBackground: { _ in XCTFail("Unreachable fallback"); return true }
+        )
+        XCTAssertNil(mapping)
+    }
+
+    func testMissingButtonsKeepConfiguredFallbackWithoutAXHitTest() {
+        let frame = CGRect(x: 100, y: 100, width: 600, height: 400)
+        let mapping = NativeDragMapping.move(
+            pointer: CGPoint(x: 400, y: 300), frame: frame, displays: [frame],
+            gap: nil, fallbackOffset: 6,
+            isBackground: { _ in XCTFail("Missing button metadata must still work"); return false }
+        )
+        XCTAssertEqual(mapping?.anchor, CGPoint(x: 400, y: 106))
+    }
 }
