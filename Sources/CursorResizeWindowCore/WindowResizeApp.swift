@@ -29,6 +29,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     private var instanceLockFileDescriptor: Int32 = -1
     private let titleBarDragSettings = TitleBarDragSettings()
     var gesture = DragGesture.idle
+    private var previewTask: Task<Void, Never>?
     private var dragFeedbackOverlay: DragFeedbackOverlay?
     private var shadowCursorController: ShadowCursorController?
 
@@ -37,6 +38,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     }
 
     deinit {
+        previewTask?.cancel()
         if instanceLockFileDescriptor >= 0 {
             close(instanceLockFileDescriptor)
         }
@@ -314,13 +316,36 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     }
 
     private func updateFeedback(_ state: NativeDragState, at point: CGPoint) {
-        if let id = state.pendingWindowID,
-           let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
-           let actualFrame = windowBounds(info) {
-            state.observeInitialWindowFrame(actualFrame)
+        guard let overlay = dragFeedbackOverlay else { return }
+        overlay.showPointer(at: point)
+        guard let id = state.windowID else {
+            overlay.updateRegionFrame(state.updatePreviewFrame(for: point))
+            return
         }
-        let frame = state.updatePreviewFrame(for: point)
-        dragFeedbackOverlay?.update(at: point, windowFrame: frame)
+        guard previewTask == nil else { return }
+        // Sample only the selected window, outside the HID callback. A snapped
+        // window can restore its old size even with the pointer held still.
+        previewTask = Task.detached(priority: .userInitiated) { [weak self] in
+            while !Task.isCancelled {
+                if let frame = Self.readWindowFrame(id) {
+                    await self?.displayPreview(frame, for: id)
+                }
+                do { try await Task.sleep(for: .milliseconds(16)) }
+                catch { return }
+            }
+        }
+    }
+
+    private nonisolated static func readWindowFrame(_ id: CGWindowID) -> CGRect? {
+        guard let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
+              (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id else { return nil }
+        return windowBounds(info)
+    }
+
+    private func displayPreview(_ frame: CGRect, for id: CGWindowID) {
+        guard !Task.isCancelled, case .dragging(.native(let state)) = gesture,
+              state.windowID == id, state.observeWindowFrame(frame) else { return }
+        dragFeedbackOverlay?.updateRegionFrame(frame)
     }
 
     private func releaseNative(_ event: CGEvent, state: NativeDragState) {
@@ -334,6 +359,8 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     }
 
     private func finishDrag() {
+        previewTask?.cancel()
+        previewTask = nil
         if case .dragging(.accessibility(let state)) = gesture { state.applier.finish() }
         gesture = .idle
         dragFeedbackOverlay?.hide(keepingShadowCursor: shadowCursorController?.isActive == true)
@@ -411,7 +438,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
                 [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
               ) as? [[String: Any]] else { return nil }
         return windows.first {
-            windowOwnerPID($0) == pid && windowLayer($0) == 0 && windowBounds($0) == frame
+            windowOwnerPID($0) == pid && windowLayer($0) == 0 && Self.windowBounds($0) == frame
         }.flatMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
     }
 
@@ -425,7 +452,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
 
         for windowInfo in windowInfoList {
             guard windowLayer(windowInfo) == 0,
-                  let bounds = windowBounds(windowInfo),
+                  let bounds = Self.windowBounds(windowInfo),
                   bounds.contains(point),
                   let pid = windowOwnerPID(windowInfo)
             else {
@@ -450,7 +477,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         return ownerPID
     }
 
-    private func windowBounds(_ windowInfo: [String: Any]) -> CGRect? {
+    private nonisolated static func windowBounds(_ windowInfo: [String: Any]) -> CGRect? {
         guard let boundsDictionary = windowInfo[kCGWindowBounds as String] else {
             return nil
         }

@@ -85,7 +85,7 @@ final class AccessibilityDrag {
 }
 
 final class NativeDragState {
-    private(set) var pendingWindowID: CGWindowID?
+    let windowID: CGWindowID?
     let mapping: NativeDragMapping
     private let displayBounds: CGRect
     private let screenBounds: [CGRect]
@@ -105,7 +105,7 @@ final class NativeDragState {
         screenBounds: [CGRect],
         frame: CGRect
     ) {
-        pendingWindowID = windowID
+        self.windowID = windowID
         self.mapping = mapping
         self.displayBounds = displayBounds
         self.screenBounds = screenBounds
@@ -137,22 +137,20 @@ final class NativeDragState {
         synthesizedPointer = point
     }
 
-    func observeInitialWindowFrame(_ actualFrame: CGRect) {
-        guard pendingWindowID != nil, actualFrame != previewFrame else { return }
-        previewFrame = actualFrame
-        pendingWindowID = nil
+    func observeWindowFrame(_ actual: CGRect) -> Bool {
+        guard windowID != nil, !actual.isEmpty, !actual.isInfinite, !actual.isNull,
+              actual != previewFrame else { return false }
+        previewFrame = actual
+        return true
     }
 
-    func updatePreviewFrame(for nextSynthesizedPointer: CGPoint) -> CGRect {
-        if pendingWindowID != nil {
-            synthesizedPointer = nextSynthesizedPointer
-            return previewFrame
-        }
-        let dx = nextSynthesizedPointer.x - synthesizedPointer.x
-        let dy = nextSynthesizedPointer.y - synthesizedPointer.y
-
-        previewFrame = mapping.target.applying(dx: dx, dy: dy, to: previewFrame)
-        synthesizedPointer = nextSynthesizedPointer
+    func updatePreviewFrame(for point: CGPoint) -> CGRect {
+        // Only estimate geometry when no Window Server window could be identified.
+        guard windowID == nil else { return previewFrame }
+        previewFrame = mapping.target.applying(
+            dx: point.x - synthesizedPointer.x, dy: point.y - synthesizedPointer.y, to: previewFrame
+        )
+        synthesizedPointer = point
         return previewFrame
     }
 }

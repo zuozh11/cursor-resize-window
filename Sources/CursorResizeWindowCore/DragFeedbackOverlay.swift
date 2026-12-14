@@ -65,11 +65,6 @@ final class DragFeedbackOverlay {
         regionPanel.orderFrontRegardless()
     }
 
-    func update(at point: CGPoint, windowFrame: CGRect) {
-        showPointer(at: point)
-        updateRegionFrame(windowFrame)
-    }
-
     func showPointer(at point: CGPoint) {
         guard let appKitPoint = appKitPoint(from: point) else {
             hideDot()

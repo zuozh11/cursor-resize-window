@@ -27,54 +27,65 @@ final class WindowResizeAppTests: XCTestCase {
         XCTAssertEqual(event.getIntegerValueField(.mouseEventClickState), 1)
         XCTAssertEqual(event.getDoubleValueField(.mouseEventPressure), 1)
     }
-    func testPreviewWaitsForRealWindowMovementBeforeFollowingPointer() {
-        let initial = CGRect(x: 100, y: 100, width: 600, height: 400)
-        let mapping = NativeDragMapping(pointer: CGPoint(x: 400, y: 300), frame: initial, target: .move)
+
+    func testMovePreviewTracksSnapAndRestoreEvenWithoutAnotherPointerEvent() {
+        let half = CGRect(x: 0, y: 30, width: 1280, height: 1410)
+        let mapping = NativeDragMapping(pointer: CGPoint(x: 640, y: 725), frame: half, target: .move)
         let state = NativeDragState(
-            windowID: 1, mapping: mapping,
-            displayBounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
-            screenBounds: [], frame: initial
+            windowID: 179, mapping: mapping, displayBounds: half, screenBounds: [half], frame: half
         )
         state.beginPreviewMovement(at: CGPoint(x: 410, y: 110))
-        XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 430, y: 120)), initial)
-        state.observeInitialWindowFrame(initial)
-        XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 460, y: 135)), initial)
-        XCTAssertNotNil(state.pendingWindowID)
-
-        let actual = initial.offsetBy(dx: 5, dy: 4)
-        state.observeInitialWindowFrame(actual)
-        XCTAssertNil(state.pendingWindowID)
-        XCTAssertEqual(
-            state.updatePreviewFrame(for: CGPoint(x: 470, y: 140)),
-            actual.offsetBy(dx: 10, dy: 5)
-        )
-        state.observeInitialWindowFrame(initial)
-        XCTAssertEqual(
-            state.updatePreviewFrame(for: CGPoint(x: 480, y: 145)),
-            actual.offsetBy(dx: 20, dy: 10)
-        )
+        XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 430, y: 120)), half)
+        XCTAssertFalse(state.observeWindowFrame(half))
+        let first = half.offsetBy(dx: 20, dy: 0)
+        XCTAssertTrue(state.observeWindowFrame(first))
+        XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 900, y: 0)), first)
+        let restored = CGRect(x: 63, y: 63, width: 2397, height: 1369)
+        XCTAssertTrue(state.observeWindowFrame(restored))
+        XCTAssertEqual(state.previewFrame, restored)
+        XCTAssertFalse(state.observeWindowFrame(.zero))
+        XCTAssertEqual(state.previewFrame, restored)
+        XCTAssertTrue(state.observeWindowFrame(half))
+        XCTAssertEqual(state.previewFrame, half)
     }
 
-    func testResizePreviewCalibratesOnceWhenAppConsumesTheFirstDrag() {
+    func testUnmatchedWindowKeepsIncrementalPreviewFromDeliveredStart() {
+        let frame = CGRect(x: 100, y: 100, width: 600, height: 400)
+        let mapping = NativeDragMapping(pointer: CGPoint(x: 400, y: 300), frame: frame, target: .move)
+        let state = NativeDragState(
+            windowID: nil, mapping: mapping, displayBounds: frame, screenBounds: [frame], frame: frame
+        )
+        let delivered = CGPoint(x: 440, y: 110)
+        state.beginPreviewMovement(at: delivered)
+        XCTAssertEqual(state.updatePreviewFrame(for: delivered), frame)
+        XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 455, y: 119)), frame.offsetBy(dx: 15, dy: 9))
+        XCTAssertFalse(state.observeWindowFrame(frame))
+    }
+
+    func testResizePreviewWaitsForRealChangesWhenTheAppConsumesTheFirstDrag() {
         let frame = CGRect(x: 100, y: 100, width: 340, height: 262)
         let mapping = NativeDragMapping(pointer: CGPoint(x: 400, y: 200), frame: frame, target: .right)
         let state = NativeDragState(
-            windowID: 9, mapping: mapping,
-            displayBounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
-            screenBounds: [], frame: frame
+            windowID: 9, mapping: mapping, displayBounds: frame, screenBounds: [], frame: frame
         )
-        func drag(_ dx: CGFloat) -> CGRect {
-            state.updatePreviewFrame(for: CGPoint(x: mapping.anchor.x + dx, y: mapping.anchor.y))
-        }
-        // Window Server consumed the first 11 points to initiate the resize.
-        XCTAssertEqual(drag(11), frame)
-        state.observeInitialWindowFrame(frame)
-        XCTAssertEqual(drag(19), frame)
+        XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 449, y: 200)), frame)
         let observed = CGRect(x: 100, y: 100, width: 348, height: 262)
-        state.observeInitialWindowFrame(observed)
-        XCTAssertEqual(drag(32), CGRect(x: 100, y: 100, width: 361, height: 262))
-        XCTAssertNil(state.pendingWindowID)
-        state.observeInitialWindowFrame(frame)
-        XCTAssertEqual(drag(33).width, 362)
+        XCTAssertTrue(state.observeWindowFrame(observed))
+        XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 470, y: 200)), observed)
+        let final = CGRect(x: 100, y: 100, width: 361, height: 262)
+        XCTAssertTrue(state.observeWindowFrame(final))
+        XCTAssertEqual(state.previewFrame, final)
+    }
+
+    func testWindowMinimumSizeWinsOverContinuedResizeInput() {
+        let frame = CGRect(x: 100, y: 100, width: 340, height: 262)
+        let mapping = NativeDragMapping(pointer: CGPoint(x: 380, y: 220), frame: frame, target: .right)
+        let state = NativeDragState(
+            windowID: 9, mapping: mapping, displayBounds: frame, screenBounds: [], frame: frame
+        )
+        XCTAssertTrue(state.observeWindowFrame(CGRect(x: 100, y: 100, width: 328, height: 262)))
+        let minimum = CGRect(x: 100, y: 100, width: 300, height: 262)
+        XCTAssertTrue(state.observeWindowFrame(minimum))
+        XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 288, y: 220)), minimum)
     }
 }
