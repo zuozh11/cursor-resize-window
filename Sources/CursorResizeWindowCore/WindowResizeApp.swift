@@ -120,10 +120,18 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
 
     /// Return true to deliver the original event unchanged.
     func handle(_ type: CGEventType, event: CGEvent, post: (CGEvent) -> Void) -> Bool {
-        switch type {
-        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             interrupted()
             return true
+        }
+        // Restore a buffered press through the live proxy first. A shortcut or
+        // button chord may end our gesture without another left mouse-up.
+        let release = type == .leftMouseUp
+        defer {
+            if release && gesture.isActive { clearGesture() }
+            if !gesture.isActive { updateMouseTap(event.flags) }
+        }
+        switch type {
         case .leftMouseDown:
             cancelDrag()
             guard DragGesture.controlOnly(event.flags),
@@ -144,13 +152,6 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
             return true
         case .leftMouseDragged, .leftMouseUp:
             let point = event.location
-            let release = type == .leftMouseUp
-            defer {
-                if release {
-                    clearGesture()
-                    updateMouseTap(event.flags)
-                }
-            }
             let drag: AXFrameApplier
             switch gesture {
             case .idle:
