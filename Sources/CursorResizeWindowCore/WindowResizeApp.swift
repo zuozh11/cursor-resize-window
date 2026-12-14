@@ -3,7 +3,6 @@
 @preconcurrency import CoreGraphics
 import Darwin
 import Foundation
-import os
 
 public enum RuntimeError: Error, CustomStringConvertible {
     case accessibilityPermissionRequired
@@ -22,17 +21,15 @@ public enum RuntimeError: Error, CustomStringConvertible {
     }
 }
 
-public final class WindowResizeApp: NSObject, NSApplicationDelegate, @unchecked Sendable {
+@MainActor
+public final class WindowResizeApp: NSObject, NSApplicationDelegate {
     private static let instanceLockPath = "/tmp/cursor-resize-window-\(getuid()).lock"
 
     private var eventTap: CFMachPort?
     private var instanceLockFileDescriptor: Int32 = -1
     private let frameApplier = AXFrameApplier()
     private let titleBarDragSettings = TitleBarDragSettings()
-    private var dragState: DragState?
-    private var consumedMouseDown: CGEvent?
-    private var dragDetected = false
-    private var nativeDragState: NativeDragState?
+    var gesture = DragGesture.idle
     private var dragFeedbackOverlay: DragFeedbackOverlay?
     private var shadowCursorController: ShadowCursorController?
 
@@ -46,7 +43,6 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate, @unchecked 
         }
     }
 
-    @MainActor
     public func run() throws {
         try acquireInstanceLock()
 
@@ -105,84 +101,120 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate, @unchecked 
         instanceLockFileDescriptor = fileDescriptor
     }
 
-    @MainActor
     public func applicationWillTerminate(_ notification: Notification) {
         cancelDrag()
     }
 
-    fileprivate func handle(_ type: CGEventType, event: CGEvent, proxy: CGEventTapProxy) -> Unmanaged<CGEvent>? {
-        if type == .leftMouseDragged,
-           event.getIntegerValueField(.eventSourceUserData) == delayedMoveDragMarker {
-            nativeDragState?.beginPreviewMovement(at: event.location)
-            updateNativeDragFeedback(at: event.location)
-            return Unmanaged.passUnretained(event)
-        }
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            cancelDrag()
-            if let eventTap {
-                CGEvent.tapEnable(tap: eventTap, enable: true)
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
+    /// Return true to pass the incoming event through the tap.
+    func handle(_ type: CGEventType, event: CGEvent, post: (CGEvent) -> Void) -> Bool {
         switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            cancelDrag()
+            if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
+            return true
         case .leftMouseDown:
-            cancelShadowCursor()
-            guard hasOnlyControlKey(event.flags), beginDrag(at: event.location) else {
-                return Unmanaged.passUnretained(event)
+            // A quick release may still be buffered when the next click arrives.
+            if case .waiting(let move) = gesture, move.release != nil {
+                deliverInitialMove(marker: move.marker, post: post)
             }
-            dragDetected = false
-            consumedMouseDown = event.copy()
-            if let nativeDragState {
-                activateApplicationIfNeeded(
-                    for: nativeDragState.window
-                )
-            }
-            return nil
+            cancelDrag()
+            guard hasOnlyControlKey(event.flags), let down = event.copy(),
+                  let route = beginDrag(at: event.location) else { return true }
+            gesture = .pressed(route, down: down)
+            return false
         case .leftMouseDragged:
-            guard dragState != nil || nativeDragState != nil else {
-                return Unmanaged.passUnretained(event)
+            let marker = event.getIntegerValueField(.eventSourceUserData)
+            if InitialMove.isDelivery(marker) {
+                deliverInitialMove(marker: marker, post: post)
+                return false
             }
-            dragDetected = true
-            if nativeDragState != nil {
-                return applyNativeResize(to: event, proxy: proxy)
-            }
-            applyAccessibilityResize(to: event.location)
-            return nil
+            return drag(event, post: post)
         case .leftMouseUp:
-            guard dragState != nil || nativeDragState != nil else {
-                return Unmanaged.passUnretained(event)
-            }
-            if !dragDetected, let consumedMouseDown {
-                consumedMouseDown.tapPostEvent(proxy)
-                event.tapPostEvent(proxy)
+            switch gesture {
+            case .idle:
+                return true
+            case .pressed(_, let down):
+                post(down)
                 finishDrag()
-                return nil
+                return true
+            case .waiting(let move):
+                move.coalesce(event.copy() ?? event)
+                return false
+            case .dragging(.native(let state)):
+                releaseNative(event, state: state)
+                return true
+            case .dragging(.accessibility(let state)):
+                resize(state, to: event.location)
+                finishDrag()
+                return false
             }
-            if let nativeDragState, nativeDragState.pendingInitialDrag != nil {
-                nativeDragState.pendingInitialMouseUp = event.copy()
-                return nil
-            }
-            if nativeDragState != nil {
-                let rewrittenEvent = finishNativeResize(with: event)
-                finishDrag(keepingShadowCursor: isShadowCursorActive)
-                return rewrittenEvent
-            }
-            applyAccessibilityResize(to: event.location)
-            finishDrag()
-            return nil
         default:
-            return Unmanaged.passUnretained(event)
+            return true
         }
     }
 
-    private func beginDrag(at point: CGPoint) -> Bool {
-        guard
-            let window = windowElement(at: point),
-            let frame = frame(of: window)
-        else {
+    private func drag(_ event: CGEvent, post: (CGEvent) -> Void) -> Bool {
+        switch gesture {
+        case .idle:
+            return true
+        case .pressed(let route, let down):
+            gesture = .dragging(route)
+            switch route {
+            case .accessibility(let state):
+                frameApplier.beginDrag(for: state.window, initialFrame: state.frame)
+                resize(state, to: event.location)
+                return false
+            case .native(let state):
+                // The first drag was sampled before the physical pointer warp.
+                let location = state.translate(event.location)
+                let anchor = state.mapping.anchor
+                let hidden = shadowCursorController?.begin(at: state.mapping.visiblePointer(for: anchor)) == true
+                if (state.isMove || hidden) && !state.warpPointerToAnchor() {
+                    shadowCursorController?.cancel()
+                }
+                down.flags.remove(.maskControl)
+                prepareNativeMouseDown(down, at: anchor)
+                post(down)
+                rewrite(event, at: location, state: state)
+                if state.isMove {
+                    let move = InitialMove(state: state, drag: event.copy() ?? event)
+                    gesture = .waiting(move)
+                    move.schedule()
+                    return false
+                }
+                updateFeedback(state, at: location)
+                return true
+            }
+        case .waiting(let move):
+            guard move.release == nil else { return false }
+            rewrite(event, at: move.state.translate(event.location), state: move.state)
+            move.coalesce(event.copy() ?? event)
+            return false
+        case .dragging(.native(let state)):
+            rewrite(event, at: state.translate(event.location), state: state)
+            updateFeedback(state, at: event.location)
+            return true
+        case .dragging(.accessibility(let state)):
+            resize(state, to: event.location)
             return false
         }
+    }
+
+    private func deliverInitialMove(marker: Int64, post: (CGEvent) -> Void) {
+        guard let move = gesture.takeInitialMove(marker: marker) else { return }
+        let point = move.drag.location
+        move.state.beginPreviewMovement(at: point)
+        updateFeedback(move.state, at: point)
+        post(move.drag)
+        if let up = move.release {
+            releaseNative(up, state: move.state)
+            post(up)
+        }
+    }
+
+    private func beginDrag(at point: CGPoint) -> DragRoute? {
+        guard let window = windowElement(at: point), let frame = frame(of: window),
+              frame.width > 0, frame.height > 0 else { return nil }
 
         let target = ResizeTarget.from(point: point, frame: frame)
         let nativeMapping = NativeDragMapping(
@@ -195,28 +227,19 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate, @unchecked 
             moveAnchor: target == .move ? trafficLightAnchor(for: window) : nil
         )
         if let displayBounds = nativeMapping.clickableDisplay(in: activeDisplayBounds()) {
-            nativeDragState = NativeDragState(
-                window: window,
+            let state = NativeDragState(
                 windowID: target == .move ? windowServerID(for: window, frame: frame) : nil,
                 mapping: nativeMapping,
                 displayBounds: displayBounds,
-                screenBounds: activeScreenBounds(),
-                frame: frame,
-                target: target
+                screenBounds: target == .move ? activeScreenBounds() : [],
+                frame: frame
             )
-            beginDragFeedback(at: nativeMapping.anchor, windowFrame: frame, target: target)
-        } else if target != .move {
-            dragState = DragState(
-                window: window,
-                downLocation: point,
-                frame: frame,
-                target: target
-            )
-            frameApplier.beginDrag(for: window, initialFrame: frame)
-        } else {
-            return false
+            activateApplicationIfNeeded(for: window)
+            dragFeedbackOverlay?.begin(at: nativeMapping.anchor, windowFrame: frame, target: target)
+            return .native(state)
         }
-        return true
+        guard target != .move else { return nil }
+        return .accessibility(AccessibilityDrag(window: window, point: point, frame: frame, target: target))
     }
 
     private func trafficLightAnchor(for window: AXUIElement) -> CGPoint? {
@@ -268,228 +291,66 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate, @unchecked 
     }
 
     private func activeScreenBounds(visibleOnly: Bool) -> [CGRect] {
-        MainActor.assumeIsolated {
-            let screens = NSScreen.screens
-            guard let primaryScreen = screens.first else {
-                return []
-            }
-
-            let flipReference = primaryScreen.frame.maxY
-            return screens.map { screen in
-                let frame = visibleOnly ? screen.visibleFrame : screen.frame
-                return CGRect(
-                    x: frame.minX,
-                    y: flipReference - frame.maxY,
-                    width: frame.width,
-                    height: frame.height
-                )
-            }
-        }
-    }
-
-    private func applyAccessibilityResize(to point: CGPoint) {
-        guard let dragState else {
-            return
+        let screens = NSScreen.screens
+        guard let primaryScreen = screens.first else {
+            return []
         }
 
-        let dx = point.x - dragState.downLocation.x
-        let dy = point.y - dragState.downLocation.y
-        guard dx != 0 || dy != 0 else {
-            return
-        }
-
-        let frame = dragState.target.applying(dx: dx, dy: dy, to: dragState.frame)
-
-        if frame != dragState.frame {
-            frameApplier.enqueue(window: dragState.window, frame: frame)
-        }
-
-        dragState.downLocation = point
-        dragState.frame = frame
-    }
-
-    private func applyNativeResize(to event: CGEvent, proxy: CGEventTapProxy) -> Unmanaged<CGEvent>? {
-        guard let nativeDragState else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let inputLocation = event.location
-        let isFirstDrag = nativeDragState.needsPointerWarp
-        event.flags.remove(.maskControl)
-        if nativeDragState.needsPointerWarp {
-            nativeDragState.needsPointerWarp = false
-            let usesShadowCursor = beginShadowCursor(
-                at: nativeDragState.visiblePointer(for: nativeDragState.mapping.anchor)
+        let flipReference = primaryScreen.frame.maxY
+        return screens.map { screen in
+            let frame = visibleOnly ? screen.visibleFrame : screen.frame
+            return CGRect(
+                x: frame.minX,
+                y: flipReference - frame.maxY,
+                width: frame.width,
+                height: frame.height
             )
-            if nativeDragState.isMove || usesShadowCursor {
-                if !nativeDragState.warpPointerToAnchor() {
-                    cancelShadowCursor()
-                }
-            }
-            if let mouseDown = consumedMouseDown {
-                mouseDown.flags.remove(.maskControl)
-                prepareNativeMouseDown(mouseDown, at: nativeDragState.mapping.anchor)
-                mouseDown.tapPostEvent(proxy)
-            }
-            event.location = nativeDragState.translateFirstDrag(inputLocation)
-        } else {
-            event.location = nativeDragState.translate(event.location)
         }
-        if isShadowCursorActive {
-            updateShadowCursor(at: nativeDragState.visiblePointer(for: event.location))
-        }
-        if nativeDragState.isMove,
-           isFirstDrag || nativeDragState.pendingInitialDrag != nil {
-            nativeDragState.pendingInitialDrag = event.copy()
-            if isFirstDrag {
-                scheduleInitialMoveDrag(for: nativeDragState)
-            }
-            return nil
-        }
-        updateNativeDragFeedback(at: event.location)
-        return Unmanaged.passUnretained(event)
     }
 
-    private func updateNativeDragFeedback(at point: CGPoint) {
-        guard let nativeDragState else { return }
-        if nativeDragState.awaitingWindowMovement,
-           let id = nativeDragState.windowID,
+    private func resize(_ state: AccessibilityDrag, to point: CGPoint) {
+        if let frame = state.update(to: point) {
+            frameApplier.enqueue(window: state.window, frame: frame)
+        }
+    }
+
+    private func rewrite(_ event: CGEvent, at point: CGPoint, state: NativeDragState) {
+        event.flags.remove(.maskControl)
+        event.location = point
+        shadowCursorController?.update(at: state.mapping.visiblePointer(for: point))
+    }
+
+    private func updateFeedback(_ state: NativeDragState, at point: CGPoint) {
+        if state.awaitingWindowMovement,
+           let id = state.windowID,
            let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
            let actualFrame = windowBounds(info) {
-            nativeDragState.observeInitialWindowFrame(actualFrame)
+            state.observeInitialWindowFrame(actualFrame)
         }
-        let previewFrame = nativeDragState.updatePreviewFrame(for: point)
-        updateDragFeedback(at: point, windowFrame: previewFrame)
+        let frame = state.updatePreviewFrame(for: point)
+        dragFeedbackOverlay?.update(at: point, windowFrame: frame)
     }
 
-    private func scheduleInitialMoveDrag(for state: NativeDragState) {
-        let identifier = ObjectIdentifier(state)
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self] in
-            guard let state = self?.nativeDragState, ObjectIdentifier(state) == identifier,
-                  let drag = state.pendingInitialDrag else {
-                return
-            }
-            let mouseUp = state.pendingInitialMouseUp
-            state.pendingInitialDrag = nil
-            state.pendingInitialMouseUp = nil
-            drag.setIntegerValueField(.eventSourceUserData, value: delayedMoveDragMarker)
-            drag.post(tap: .cghidEventTap)
-            // Keep mouse-up in its original coordinates so the normal handler
-            // translates it and finishes cursor/preview cleanup exactly once.
-            mouseUp?.post(tap: .cghidEventTap)
-        }
-    }
-
-    private func finishNativeResize(with event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard let nativeDragState else {
-            return Unmanaged.passUnretained(event)
-        }
-
+    private func releaseNative(_ event: CGEvent, state: NativeDragState) {
         event.flags.remove(.maskControl)
-        event.location = nativeDragState.translate(event.location)
-        if isShadowCursorActive {
-            let visiblePointer = nativeDragState.visiblePointer(for: event.location)
-            updateShadowCursor(at: visiblePointer)
-            finishShadowCursor(
-                afterMouseUpAt: visiblePointer,
-                restoreDelay: nativeDragState.isMove ? .milliseconds(20) : nil
-            )
-        }
-        return Unmanaged.passUnretained(event)
-    }
-
-    private func finishDrag(keepingShadowCursor: Bool = false) {
-        if dragState != nil {
-            frameApplier.endDrag()
-        }
-        dragState = nil
-        nativeDragState = nil
-        consumedMouseDown = nil
-        dragDetected = false
-        hideDragFeedback(keepingShadowCursor: keepingShadowCursor)
-    }
-
-    private func cancelDrag() {
-        cancelShadowCursor()
+        event.location = state.translate(event.location)
+        shadowCursorController?.finishAfterMouseUp(
+            at: state.mapping.visiblePointer(for: event.location),
+            restoreDelay: state.isMove ? .milliseconds(20) : nil
+        )
         finishDrag()
     }
 
-    private func updateDragFeedback(at point: CGPoint, windowFrame: CGRect) {
-        guard let dragFeedbackOverlay else {
-            return
-        }
-
-        DispatchQueue.main.async {
-            dragFeedbackOverlay.update(at: point, windowFrame: windowFrame)
-        }
+    private func finishDrag() {
+        if case .dragging(.accessibility) = gesture { frameApplier.endDrag() }
+        gesture = .idle
+        dragFeedbackOverlay?.hide(keepingShadowCursor: shadowCursorController?.isActive == true)
     }
 
-    private func hideDragFeedback(keepingShadowCursor: Bool = false) {
-        guard let dragFeedbackOverlay else {
-            return
-        }
-
-        DispatchQueue.main.async {
-            dragFeedbackOverlay.hide(keepingShadowCursor: keepingShadowCursor)
-        }
-    }
-
-    private var isShadowCursorActive: Bool {
-        guard let shadowCursorController else {
-            return false
-        }
-        return MainActor.assumeIsolated {
-            shadowCursorController.isActive
-        }
-    }
-
-    private func beginShadowCursor(at point: CGPoint) -> Bool {
-        guard let shadowCursorController else {
-            return false
-        }
-        return MainActor.assumeIsolated {
-            shadowCursorController.begin(at: point)
-        }
-    }
-
-    private func updateShadowCursor(at point: CGPoint) {
-        guard let shadowCursorController else {
-            return
-        }
-        MainActor.assumeIsolated {
-            shadowCursorController.update(at: point)
-        }
-    }
-
-    private func finishShadowCursor(
-        afterMouseUpAt point: CGPoint,
-        restoreDelay: DispatchTimeInterval?
-    ) {
-        guard let shadowCursorController else {
-            return
-        }
-        MainActor.assumeIsolated {
-            shadowCursorController.finishAfterMouseUp(at: point, restoreDelay: restoreDelay)
-        }
-    }
-
-    private func cancelShadowCursor() {
-        guard let shadowCursorController else {
-            return
-        }
-        MainActor.assumeIsolated {
-            shadowCursorController.cancel()
-        }
-    }
-
-    private func beginDragFeedback(at point: CGPoint, windowFrame: CGRect, target: ResizeTarget) {
-        guard let dragFeedbackOverlay else {
-            return
-        }
-
-        DispatchQueue.main.async {
-            dragFeedbackOverlay.begin(at: point, windowFrame: windowFrame, target: target)
-        }
+    private func cancelDrag() {
+        shadowCursorController?.cancel()
+        if case .idle = gesture { return }
+        finishDrag()
     }
 
     private func activateApplicationIfNeeded(for window: AXUIElement) {
@@ -498,12 +359,10 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate, @unchecked 
             return
         }
 
-        MainActor.assumeIsolated {
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else {
-                return
-            }
-            _ = NSRunningApplication(processIdentifier: pid)?.activate()
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else {
+            return
         }
+        _ = NSRunningApplication(processIdentifier: pid)?.activate()
     }
 
     private func windowElement(at point: CGPoint) -> AXUIElement? {
@@ -656,510 +515,12 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate, @unchecked 
 
         return CGRect(origin: position, size: size)
     }
-
-}
-
-final class NativeDragState {
-    let window: AXUIElement
-    let windowID: CGWindowID?
-    private(set) var awaitingWindowMovement: Bool
-    let mapping: NativeDragMapping
-    private let displayBounds: CGRect
-    private let screenBounds: [CGRect]
-    private let target: ResizeTarget
-    private var synthesizedPointer: CGPoint
-    private var previewFrame: CGRect
-    private var usesWarpedPointer = false
-    private var usesWarpedEventCoordinates = false
-    var needsPointerWarp = true
-    var pendingInitialDrag: CGEvent?
-    var pendingInitialMouseUp: CGEvent?
-
-    var isMove: Bool {
-        target == .move
-    }
-
-    init(
-        window: AXUIElement,
-        windowID: CGWindowID?,
-        mapping: NativeDragMapping,
-        displayBounds: CGRect,
-        screenBounds: [CGRect],
-        frame: CGRect,
-        target: ResizeTarget
-    ) {
-        self.window = window
-        self.windowID = windowID
-        awaitingWindowMovement = target == .move && windowID != nil
-        self.mapping = mapping
-        self.displayBounds = displayBounds
-        self.screenBounds = screenBounds
-        synthesizedPointer = mapping.anchor
-        previewFrame = frame
-        self.target = target
-    }
-
-    func translate(_ point: CGPoint) -> CGPoint {
-        if usesWarpedPointer {
-            if !usesWarpedEventCoordinates,
-               !mapping.isInWarpedCoordinateSpace(point)
-            {
-                if target == .move {
-                    return mapping.translate(point, constrainedToAny: screenBounds)
-                }
-                return mapping.translate(point, constrainedTo: displayBounds)
-            }
-            usesWarpedEventCoordinates = true
-            if target == .move {
-                return mapping.constrain(point, toAny: screenBounds)
-            }
-            return mapping.constrainWarpedPointer(point, to: displayBounds)
-        }
-        if target == .move {
-            return mapping.translate(point, constrainedToAny: screenBounds)
-        }
-        return mapping.translate(point, constrainedTo: displayBounds)
-    }
-
-    func translateFirstDrag(_ point: CGPoint) -> CGPoint {
-        if target == .move {
-            return mapping.translate(point, constrainedToAny: screenBounds)
-        }
-        return mapping.translate(point, constrainedTo: displayBounds)
-    }
-
-    func warpPointerToAnchor() -> Bool {
-        _ = setLocalEventsSuppressionInterval(0)
-        usesWarpedPointer = CGWarpMouseCursorPosition(mapping.anchor) == .success
-        if usesWarpedPointer {
-            CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-        }
-        return usesWarpedPointer
-    }
-
-    func visiblePointer(for synthesizedPointer: CGPoint) -> CGPoint {
-        mapping.visiblePointer(for: synthesizedPointer)
-    }
-
-    func beginPreviewMovement(at point: CGPoint) {
-        synthesizedPointer = point
-    }
-
-    func observeInitialWindowFrame(_ actualFrame: CGRect) {
-        guard awaitingWindowMovement, actualFrame != previewFrame else { return }
-        previewFrame = actualFrame
-        awaitingWindowMovement = false
-    }
-
-    func updatePreviewFrame(for nextSynthesizedPointer: CGPoint) -> CGRect {
-        if awaitingWindowMovement {
-            synthesizedPointer = nextSynthesizedPointer
-            return previewFrame
-        }
-        let dx = nextSynthesizedPointer.x - synthesizedPointer.x
-        let dy = nextSynthesizedPointer.y - synthesizedPointer.y
-
-        previewFrame = target.applying(dx: dx, dy: dy, to: previewFrame)
-        synthesizedPointer = nextSynthesizedPointer
-        return previewFrame
-    }
-}
-
-@MainActor
-private final class ShadowCursorController {
-    private struct Session {
-        let id: UInt64
-        let image: NSImage
-        let hotSpot: CGPoint
-        var visiblePoint: CGPoint
-    }
-
-    private let overlay: DragFeedbackOverlay
-    private let backgroundCursorAccess = BackgroundCursorAccess()
-    private var session: Session?
-    private var nextSessionID: UInt64 = 0
-    private var ownsCursorHide = false
-
-    var isActive: Bool {
-        session != nil && ownsCursorHide
-    }
-
-    init(overlay: DragFeedbackOverlay) {
-        self.overlay = overlay
-    }
-
-    func begin(at point: CGPoint) -> Bool {
-        cancel()
-        guard let backgroundCursorAccess,
-              backgroundCursorAccess.enable()
-        else {
-            return false
-        }
-
-        guard let cursor = NSCursor.currentSystem else {
-            backgroundCursorAccess.disable()
-            return false
-        }
-        // NSCursor images do not include the Accessibility pointer-size multiplier.
-        // Read each gesture so settings changes take effect without restarting.
-        let preferences = UserDefaults.standard.persistentDomain(forName: "com.apple.universalaccess")
-        let scale = (preferences?["mouseDriverCursorSize"] as? NSNumber)?.doubleValue ?? 1
-        let appearance = ShadowCursorAppearance(
-            image: cursor.image,
-            hotSpot: cursor.hotSpot,
-            scale: CGFloat(scale)
-        )
-        guard CGDisplayHideCursor(CGMainDisplayID()) == .success else {
-            backgroundCursorAccess.disable()
-            return false
-        }
-        ownsCursorHide = true
-        nextSessionID &+= 1
-        session = Session(
-            id: nextSessionID,
-            image: appearance.image,
-            hotSpot: appearance.hotSpot,
-            visiblePoint: point
-        )
-        overlay.showShadowCursor(at: point, image: appearance.image, hotSpot: appearance.hotSpot)
-        return true
-    }
-
-    func update(at point: CGPoint) {
-        guard var session else {
-            return
-        }
-        session.visiblePoint = point
-        self.session = session
-        overlay.showShadowCursor(at: point, image: session.image, hotSpot: session.hotSpot)
-    }
-
-    func finishAfterMouseUp(at point: CGPoint, restoreDelay: DispatchTimeInterval?) {
-        update(at: point)
-        guard let session else {
-            return
-        }
-        if let restoreDelay {
-            DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) { [weak self] in
-                self?.restore(sessionID: session.id)
-            }
-            return
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.restore(sessionID: session.id)
-        }
-    }
-
-    func cancel() {
-        restore(sessionID: nil)
-    }
-
-    private func restore(sessionID: UInt64?) {
-        guard let session,
-              sessionID == nil || session.id == sessionID
-        else {
-            return
-        }
-
-        _ = setLocalEventsSuppressionInterval(0)
-        _ = CGWarpMouseCursorPosition(session.visiblePoint)
-        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-        if ownsCursorHide {
-            _ = CGDisplayShowCursor(CGMainDisplayID())
-            ownsCursorHide = false
-        }
-        self.session = nil
-        overlay.hideShadowCursor()
-    }
-}
-
-private final class BackgroundCursorAccess {
-    private typealias DefaultConnection = @convention(c) () -> Int32
-    private typealias SetConnectionProperty = @convention(c) (
-        Int32,
-        Int32,
-        CFString,
-        CFTypeRef
-    ) -> CGError
-
-    private let connection: Int32
-    private let setConnectionProperty: SetConnectionProperty
-    private var isEnabled = false
-
-    init?() {
-        guard
-            let defaultConnectionSymbol = dlsym(
-                UnsafeMutableRawPointer(bitPattern: -2),
-                "_CGSDefaultConnection"
-            ),
-            let setConnectionPropertySymbol = dlsym(
-                UnsafeMutableRawPointer(bitPattern: -2),
-                "CGSSetConnectionProperty"
-            )
-        else {
-            return nil
-        }
-
-        let defaultConnection = unsafeBitCast(defaultConnectionSymbol, to: DefaultConnection.self)
-        setConnectionProperty = unsafeBitCast(
-            setConnectionPropertySymbol,
-            to: SetConnectionProperty.self
-        )
-        connection = defaultConnection()
-    }
-
-    func enable() -> Bool {
-        if isEnabled {
-            return true
-        }
-        let result = setConnectionProperty(
-            connection,
-            connection,
-            "SetsCursorInBackground" as CFString,
-            kCFBooleanTrue
-        )
-        isEnabled = result == .success
-        return isEnabled
-    }
-
-    func disable() {
-        guard isEnabled else {
-            return
-        }
-        _ = setConnectionProperty(
-            connection,
-            connection,
-            "SetsCursorInBackground" as CFString,
-            kCFBooleanFalse
-        )
-        isEnabled = false
-    }
-}
-
-private final class DragState: @unchecked Sendable {
-    let window: AXUIElement
-    var downLocation: CGPoint
-    var frame: CGRect
-    let target: ResizeTarget
-
-    init(
-        window: AXUIElement,
-        downLocation: CGPoint,
-        frame: CGRect,
-        target: ResizeTarget
-    ) {
-        self.window = window
-        self.downLocation = downLocation
-        self.frame = frame
-        self.target = target
-    }
-}
-
-@_silgen_name("CGSetLocalEventsSuppressionInterval")
-private func setLocalEventsSuppressionInterval(_ seconds: CFTimeInterval) -> CGError
-
-
-private struct FrameUpdate: @unchecked Sendable {
-    let window: AXUIElement
-    let frame: CGRect
-}
-
-private struct FrameApplierState {
-    var pendingUpdate: FrameUpdate?
-    var applying = false
-}
-
-private final class AXFrameApplier: @unchecked Sendable {
-    private static let frameIntervalNanoseconds: UInt64 = 8_333_333
-    private static let frameIntervalAbsoluteTime = nanosecondsToAbsoluteTime(frameIntervalNanoseconds)
-    private static let positionAttribute = kAXPositionAttribute as CFString
-    private static let sizeAttribute = kAXSizeAttribute as CFString
-    private static let enhancedUIAttribute = "AXEnhancedUserInterface" as CFString
-
-    private let queue = DispatchQueue(label: "cursor-resize-window.ax-frame-applier", qos: .userInteractive)
-    private let state = OSAllocatedUnfairLock(initialState: FrameApplierState())
-    private var enhancedUISession: EnhancedUISession?
-    private var lastAppliedFrame: CGRect?
-    private var lastFrameStartTime: UInt64 = 0
-
-    func beginDrag(for window: AXUIElement, initialFrame: CGRect) {
-        lastAppliedFrame = initialFrame
-        lastFrameStartTime = 0
-
-        guard let application = applicationElement(for: window) else {
-            enhancedUISession = nil
-            return
-        }
-
-        let shouldRestore = boolAttribute(application, Self.enhancedUIAttribute)
-        enhancedUISession = EnhancedUISession(application: application, shouldRestore: shouldRestore)
-
-        if shouldRestore {
-            AXUIElementSetAttributeValue(application, Self.enhancedUIAttribute, kCFBooleanFalse)
-        }
-    }
-
-    func endDrag() {
-        guard let session = enhancedUISession else {
-            return
-        }
-        enhancedUISession = nil
-
-        queue.async {
-            if session.shouldRestore {
-                AXUIElementSetAttributeValue(
-                    session.application,
-                    Self.enhancedUIAttribute,
-                    kCFBooleanTrue
-                )
-            }
-        }
-    }
-
-    func enqueue(window: AXUIElement, frame: CGRect) {
-        let shouldStart = state.withLock { state in
-            state.pendingUpdate = FrameUpdate(window: window, frame: frame)
-
-            if state.applying {
-                return false
-            }
-
-            state.applying = true
-            return true
-        }
-
-        if shouldStart {
-            queue.async { [weak self] in
-                self?.drain()
-            }
-        }
-    }
-
-    private func drain() {
-        while true {
-            guard let queuedUpdate = takePendingUpdateOrFinish() else {
-                return
-            }
-
-            waitForNextFrame()
-            let update = takeLatestUpdate(replacing: queuedUpdate)
-            apply(update)
-        }
-    }
-
-    private func takePendingUpdateOrFinish() -> FrameUpdate? {
-        state.withLock { state in
-            guard let update = state.pendingUpdate else {
-                state.applying = false
-                return nil
-            }
-
-            state.pendingUpdate = nil
-            return update
-        }
-    }
-
-    private func takeLatestUpdate(replacing queuedUpdate: FrameUpdate) -> FrameUpdate {
-        state.withLock { state in
-            guard let latestUpdate = state.pendingUpdate else {
-                return queuedUpdate
-            }
-
-            state.pendingUpdate = nil
-            return latestUpdate
-        }
-    }
-
-    private func set(_ update: FrameUpdate) {
-        let previousFrame = lastAppliedFrame
-        let shouldSetPosition: Bool
-        let shouldSetSize: Bool
-
-        if let previousFrame {
-            shouldSetPosition = previousFrame.origin != update.frame.origin
-            shouldSetSize = previousFrame.size != update.frame.size
-        } else {
-            shouldSetPosition = true
-            shouldSetSize = true
-        }
-
-        if shouldSetPosition {
-            var position = update.frame.origin
-            if let positionValue = AXValueCreate(.cgPoint, &position) {
-                AXUIElementSetAttributeValue(update.window, Self.positionAttribute, positionValue)
-            }
-        }
-
-        if shouldSetSize {
-            var size = update.frame.size
-            if let sizeValue = AXValueCreate(.cgSize, &size) {
-                AXUIElementSetAttributeValue(update.window, Self.sizeAttribute, sizeValue)
-            }
-        }
-
-        lastAppliedFrame = update.frame
-    }
-
-    private func apply(_ update: FrameUpdate) {
-        lastFrameStartTime = mach_absolute_time()
-        set(update)
-    }
-
-    private func waitForNextFrame() {
-        guard lastFrameStartTime > 0 else {
-            return
-        }
-
-        let now = mach_absolute_time()
-        let nextFrameTime = lastFrameStartTime + Self.frameIntervalAbsoluteTime
-        guard now < nextFrameTime else {
-            return
-        }
-
-        mach_wait_until(nextFrameTime)
-    }
-
-    private static func nanosecondsToAbsoluteTime(_ nanoseconds: UInt64) -> UInt64 {
-        var timebase = mach_timebase_info_data_t()
-        mach_timebase_info(&timebase)
-
-        let numerator = nanoseconds * UInt64(timebase.denom)
-        let denominator = UInt64(timebase.numer)
-        return max(1, (numerator + denominator - 1) / denominator)
-    }
-
-    private func applicationElement(for window: AXUIElement) -> AXUIElement? {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(window, &pid) == .success else {
-            return nil
-        }
-
-        return AXUIElementCreateApplication(pid)
-    }
-
-    private func boolAttribute(_ element: AXUIElement, _ attribute: CFString) -> Bool {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
-              let value
-        else {
-            return false
-        }
-
-        return CFBooleanGetValue((value as! CFBoolean))
-    }
-}
-
-private struct EnhancedUISession {
-    let application: AXUIElement
-    let shouldRestore: Bool
 }
 
 private func hasOnlyControlKey(_ flags: CGEventFlags) -> Bool {
     let keyMask: CGEventFlags = [.maskControl, .maskCommand, .maskAlternate, .maskShift, .maskSecondaryFn]
     return flags.intersection(keyMask) == .maskControl
 }
-
-private let delayedMoveDragMarker: Int64 = 0x4352_5749
 
 func prepareNativeMouseDown(
     _ event: CGEvent,
@@ -1185,5 +546,11 @@ private func eventCallback(
     }
 
     let app = Unmanaged<WindowResizeApp>.fromOpaque(refcon).takeUnretainedValue()
-    return app.handle(type, event: event, proxy: proxy)
+    // The tap source is installed on the main run loop in run().
+    // The proxy is only valid during this synchronous callback.
+    nonisolated(unsafe) let tapProxy = proxy
+    let passThrough = MainActor.assumeIsolated {
+        app.handle(type, event: event) { $0.tapPostEvent(tapProxy) }
+    }
+    return passThrough ? Unmanaged.passUnretained(event) : nil
 }

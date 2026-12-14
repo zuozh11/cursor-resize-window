@@ -31,9 +31,9 @@ final class WindowResizeAppTests: XCTestCase {
         let initial = CGRect(x: 100, y: 100, width: 600, height: 400)
         let mapping = NativeDragMapping(pointer: CGPoint(x: 400, y: 300), frame: initial, target: .move)
         let state = NativeDragState(
-            window: AXUIElementCreateSystemWide(), windowID: 1, mapping: mapping,
+            windowID: 1, mapping: mapping,
             displayBounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
-            screenBounds: [], frame: initial, target: .move
+            screenBounds: [], frame: initial
         )
         state.beginPreviewMovement(at: CGPoint(x: 410, y: 110))
         XCTAssertEqual(state.updatePreviewFrame(for: CGPoint(x: 430, y: 120)), initial)
