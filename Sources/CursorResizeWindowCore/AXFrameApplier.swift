@@ -6,7 +6,7 @@ import os
 /// release on the same window, even when the two arrive in the same run-loop turn.
 final class AXFrameApplier: @unchecked Sendable {
     private static let queue = DispatchQueue(label: "cursor-resize-window.ax", qos: .userInteractive)
-    private let pending = OSAllocatedUnfairLock<CGPoint?>(initialState: nil)
+    private let input = OSAllocatedUnfairLock(initialState: (point: CGPoint?.none, scheduled: false))
     private let released = DispatchSemaphore(value: 0)
 
     let target: ResizeTarget
@@ -47,9 +47,13 @@ final class AXFrameApplier: @unchecked Sendable {
         _ point: CGPoint, final: Bool = false,
         feedback: @escaping @MainActor @Sendable (AXFrameApplier, CGRect) -> Void
     ) {
-        let schedule = pending.withLock { latest in
-            defer { latest = point }
-            return latest == nil
+        let schedule = input.withLock { latest in
+            // An identical mouse-up must not replay a refused or externally
+            // adjusted move. Keep the point until superseded or cancelled.
+            if target == .move && latest.point == point { return false }
+            latest.point = point
+            defer { latest.scheduled = true }
+            return !latest.scheduled
         }
         if final { released.signal() }
         guard schedule else { return }
@@ -57,9 +61,9 @@ final class AXFrameApplier: @unchecked Sendable {
             // Apply the first sample immediately. Merge high-rate input between
             // frames, waking early on release so a re-grab never waits for a timer.
             if self.nextUpdate > .now() { _ = self.released.wait(timeout: self.nextUpdate) }
-            let point = self.pending.withLock { latest in
-                defer { latest = nil }
-                return latest
+            let point = self.input.withLock { latest in
+                latest.scheduled = false
+                return latest.point
             }
             guard let point else { return }
             self.nextUpdate = .now() + .milliseconds(8)
@@ -69,7 +73,7 @@ final class AXFrameApplier: @unchecked Sendable {
     }
 
     func cancel() {
-        pending.withLock { $0 = nil }
+        input.withLock { $0.point = nil }
         released.signal()
     }
 
@@ -94,10 +98,42 @@ final class AXFrameApplier: @unchecked Sendable {
                 AXUIElementSetAttributeValue(app, enhanced, kCFBooleanTrue)
             }
         }
-        let result = target == .move ? window.setPosition(next.origin) : resize(to: next, from: previous)
+        let result = target == .move ? move(to: next.origin, sample: point) : resize(to: next, from: previous)
         guard let frame = result else { return nil }
         actual = frame
         return frame
+    }
+
+    private func move(to origin: CGPoint, sample: CGPoint) -> CGRect? {
+        // Commit each sampled frame even when input arrives faster than AX.
+        // Only the retry needs to match the newest sample.
+        guard origin != actual.origin, input.withLock({ $0.point != nil }) else { return actual }
+        let start = DispatchTime.now()
+        let deadline = start + .milliseconds(35)
+        let placed = window.setPosition(origin)
+        guard placed == actual, .now() < deadline else { return placed }
+        // A delayed write can still arrive after mouse-up. Wait from the time
+        // of the request, waking immediately if the gesture was cancelled.
+        let check = start + .milliseconds(14)
+        while released.wait(timeout: check) == .success {
+            guard let latest = input.withLock({ $0.point }) else { return nil }
+            if latest != sample {
+                // Give a distinct release priority. When returning to the
+                // starting position, first check whether the old write landed.
+                var preview = geometry
+                let end = preview.destination(at: latest, actual: actual).origin
+                if end != actual.origin && end != origin {
+                    nextUpdate = .now()
+                    return placed
+                }
+            }
+        }
+        let observed = window.frame
+        // A single flick may have no further samples. Only retry an unchanged
+        // window, while this is still the latest request in the same gesture.
+        guard observed == actual, .now() < deadline,
+              input.withLock({ $0.point == sample }) else { return observed }
+        return window.setPosition(origin)
     }
 
     private func resize(to next: CGRect, from previous: CGSize) -> CGRect? {
