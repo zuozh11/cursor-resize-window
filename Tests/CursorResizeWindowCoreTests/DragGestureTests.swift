@@ -30,6 +30,126 @@ final class DragGestureTests: XCTestCase {
         return result
     }
 
+    private func fastMove(dx: CGFloat, deadline: DispatchTime) throws -> InitialMove {
+        let anchor = CGPoint(x: 246, y: 116)
+        let window = frame.offsetBy(dx: 100, dy: 0)
+        let map = NativeDragMapping(pointer: start, frame: window, target: .move, moveAnchor: anchor)
+        let state = NativeDragState(
+            windowID: nil, mapping: map, displayBounds: screen, screenBounds: [screen], frame: window, buttonGapRadius: 4
+        )
+        let first = try event(.leftMouseDragged, dx: dx)
+        first.flags = []
+        first.location = state.translate(first.location)
+        first.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
+        state.didWarpToAnchor()
+        return InitialMove(state: state, drag: first, deadline: deadline)
+    }
+
+    func testFastPressThenPauseStartsNearTitleBarAndDeliversFullTravelWithoutMoreInput() throws {
+        for dx in [CGFloat(-44), -180, -6, 90] {
+            let app = WindowResizeApp()
+            let move = try fastMove(dx: dx, deadline: .distantFuture)
+            let anchor = move.state.mapping.anchor
+            app.gesture = .waiting(move)
+            var sent: [CGEvent] = []
+            let first = try signal(move)
+            XCTAssertFalse(app.handle(.leftMouseDragged, event: first) { sent.append($0) })
+            let step = try XCTUnwrap(sent.first)
+            XCTAssertEqual(sent.count, 1)
+            XCTAssertEqual(step.location.y, anchor.y)
+            XCTAssertGreaterThan((step.location.x - anchor.x) * dx, 0)
+            XCTAssertLessThanOrEqual(abs(step.location.x - anchor.x), 2)
+            XCTAssertEqual(step.getIntegerValueField(.mouseEventDeltaX), Int64(step.location.x - anchor.x))
+            guard case .waiting(let rest) = app.gesture else { return XCTFail("Lost remaining travel") }
+            XCTAssertNotEqual(rest.marker, move.marker)
+            XCTAssertFalse(app.handle(.leftMouseDragged, event: first) { _ in XCTFail("Stale signal") })
+            let second = try signal(rest)
+            XCTAssertFalse(app.handle(.leftMouseDragged, event: second) { sent.append($0) })
+            XCTAssertEqual(sent.map(\.type), [.leftMouseDragged, .leftMouseDragged])
+            XCTAssertEqual(sent.last?.location, CGPoint(x: anchor.x + dx, y: anchor.y))
+            XCTAssertEqual(sent.reduce(0) { $0 + $1.getIntegerValueField(.mouseEventDeltaX) }, Int64(dx))
+            let up = try event(.leftMouseUp)
+            up.location = anchor
+            XCTAssertTrue(app.handle(.leftMouseUp, event: up) { _ in XCTFail("Duplicate release") })
+            XCTAssertEqual(up.location, sent.last?.location)
+        }
+    }
+
+    func testFastInputBeatingTimerCanReverseAndReleaseDuringCatchUp() throws {
+        let app = WindowResizeApp()
+        let move = try fastMove(dx: -44, deadline: .now())
+        app.gesture = .waiting(move)
+        let fast = try event(.leftMouseDragged)
+        fast.location = CGPoint(x: 110, y: 116)
+        XCTAssertTrue(app.handle(.leftMouseDragged, event: fast) { _ in XCTFail("Duplicate drag") })
+        XCTAssertEqual(fast.location, CGPoint(x: 244, y: 116))
+        guard case .waiting(let rest) = app.gesture else { return XCTFail("Missing catch-up") }
+        let stale = try signal(move)
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: stale) { _ in XCTFail("Late timer") })
+        let reverse = try event(.leftMouseDragged)
+        reverse.location = CGPoint(x: 320, y: 122)
+        var sent: [CGEvent] = []
+        let pass = app.handle(.leftMouseDragged, event: reverse) { sent.append($0) }
+        if pass { sent.append(reverse) }
+        let up = try event(.leftMouseUp)
+        up.location = CGPoint(x: 320, y: 122)
+        if app.handle(.leftMouseUp, event: up, post: { sent.append($0) }) { sent.append(up) }
+        let delivery = try signal(rest)
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: delivery) { sent.append($0) })
+        XCTAssertEqual(sent.map(\.type), [.leftMouseDragged, .leftMouseUp])
+        XCTAssertEqual(sent.map(\.location), Array(repeating: CGPoint(x: 276, y: 122), count: 2))
+        XCTAssertEqual(sent.first?.getIntegerValueField(.mouseEventDeltaX), 32)
+        XCTAssertEqual(sent.first?.getIntegerValueField(.mouseEventDeltaY), 6)
+        XCTAssertFalse(sent.contains { $0.flags.contains(.maskControl) })
+        guard case .idle = app.gesture else { return XCTFail("Missing release cleanup") }
+    }
+
+    func testQuickRegrabFlushesCatchUpOnceAndIgnoresBothOldTimers() throws {
+        let app = WindowResizeApp()
+        let move = try fastMove(dx: -180, deadline: .distantFuture)
+        app.gesture = .waiting(move)
+        var sent: [CGEvent] = []
+        let first = try signal(move)
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: first) { sent.append($0) })
+        guard case .waiting(let rest) = app.gesture else { return XCTFail("Missing catch-up") }
+        let up = try event(.leftMouseUp)
+        up.location = move.state.mapping.anchor
+        XCTAssertFalse(app.handle(.leftMouseUp, event: up) { sent.append($0) })
+        let click = try event(.leftMouseDown)
+        click.flags = []
+        XCTAssertTrue(app.handle(.leftMouseDown, event: click) { sent.append($0) })
+        XCTAssertEqual(sent.map(\.type), [.leftMouseDragged, .leftMouseDragged, .leftMouseUp])
+        XCTAssertEqual(sent.map { $0.location.x }, [244, 66, 66])
+        let next = try fastMove(dx: 8, deadline: .distantFuture)
+        app.gesture = .waiting(next)
+        for stale in [first, try signal(rest)] {
+            XCTAssertFalse(app.handle(.leftMouseDragged, event: stale) { _ in XCTFail("Stale timer") })
+        }
+        guard case .waiting(let current) = app.gesture else { return XCTFail("Lost new press") }
+        XCTAssertTrue(current === next)
+    }
+
+    func testSmallDragInsideButtonGapNeedsNoSecondSignal() throws {
+        let app = WindowResizeApp()
+        let move = try fastMove(dx: -3, deadline: .distantFuture)
+        app.gesture = .waiting(move)
+        let first = try signal(move)
+        var sent: [CGPoint] = []
+        XCTAssertFalse(app.handle(.leftMouseDragged, event: first) { sent.append($0.location) })
+        XCTAssertEqual(sent, [CGPoint(x: 243, y: 116)])
+        guard case .dragging = app.gesture else { return XCTFail("Extra delay") }
+    }
+
+    func testFirstStepLeavesRoomForRoundingAtTheButtonBoundary() throws {
+        let move = try fastMove(dx: 0, deadline: .distantFuture)
+        let anchor = move.state.mapping.anchor
+        let almostOnButton = CGPoint(x: anchor.x + 3.9, y: anchor.y)
+        XCTAssertEqual(move.state.titleBarStep(toward: almostOnButton), CGPoint(x: 248, y: 116))
+        let fallback = state()
+        XCTAssertNil(fallback.titleBarStep(toward: CGPoint(x: 417, y: 103)))
+        XCTAssertEqual(fallback.titleBarStep(toward: CGPoint(x: 400, y: 98)), CGPoint(x: 400, y: 101))
+    }
+
     func testControlClickReplaysDownAtOriginalLocationAndPassesUp() throws {
         let app = WindowResizeApp()
         let down = try event(.leftMouseDown)
@@ -93,6 +213,7 @@ final class DragGestureTests: XCTestCase {
             XCTAssertTrue(app.handle(disabled, event: old.drag) { _ in XCTFail("Unexpected post") })
             guard case .idle = app.gesture else { return XCTFail("Did not cancel") }
             let next = InitialMove(state: state(), drag: try event(.leftMouseDragged))
+            next.drag.location = next.state.mapping.anchor
             app.gesture = .waiting(next)
             let stale = try signal(old)
             XCTAssertFalse(app.handle(.leftMouseDragged, event: stale) { _ in XCTFail("Stale event") })

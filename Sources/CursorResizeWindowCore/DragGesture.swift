@@ -12,14 +12,6 @@ enum DragGesture {
     case pressed(DragRoute, down: CGEvent)
     case waiting(InitialMove)
     case dragging(DragRoute)
-
-    /// The delayed HID event is only a delivery signal. Real input may have
-    /// updated the buffered drag or ended this gesture while it was in flight.
-    mutating func takeInitialMove(marker: Int64) -> InitialMove? {
-        guard case .waiting(let move) = self, move.marker == marker else { return nil }
-        self = .dragging(.native(move.state))
-        return move
-    }
 }
 
 @MainActor
@@ -30,14 +22,19 @@ final class InitialMove {
     let marker: Int64
     let state: NativeDragState
     let deadline: DispatchTime
+    private let continuationFrom: CGPoint?
     private(set) var drag: CGEvent
     private(set) var release: CGEvent?
 
-    init(state: NativeDragState, drag: CGEvent, deadline: DispatchTime = .now() + .milliseconds(10)) {
+    init(
+        state: NativeDragState, drag: CGEvent, deadline: DispatchTime = .now() + .milliseconds(10),
+        continuationFrom: CGPoint? = nil
+    ) {
         Self.sequence &+= 1
         marker = Self.prefix | Int64(Self.sequence)
         self.state = state
         self.deadline = deadline
+        self.continuationFrom = continuationFrom
         self.drag = drag
     }
 
@@ -52,6 +49,32 @@ final class InitialMove {
         } else {
             drag = event
         }
+    }
+
+    /// A fast press can put the first coalesced drag over a title-bar button
+    /// or outside the window. Give the app a short movement at the press first.
+    /// Keep the full destination separate, even if the mouse stops immediately.
+    func prepareDelivery(_ event: CGEvent) -> InitialMove? {
+        func setDelta(from origin: CGPoint) {
+            event.flags.insert(.maskNonCoalesced)
+            event.setIntegerValueField(.mouseEventDeltaX, value: Int64((event.location.x - origin.x).rounded()))
+            event.setIntegerValueField(.mouseEventDeltaY, value: Int64((event.location.y - origin.y).rounded()))
+        }
+
+        if let continuationFrom {
+            setDelta(from: continuationFrom)
+            return nil
+        }
+
+        defer { state.beginPreviewMovement(at: event.location) }
+        guard release == nil, let step = state.titleBarStep(toward: event.location),
+              let destination = event.copy() else { return nil }
+        event.location = step
+        setDelta(from: state.mapping.anchor)
+        return InitialMove(
+            state: state, drag: destination, deadline: .now() + .milliseconds(8),
+            continuationFrom: event.location
+        )
     }
 
     func schedule() {
@@ -91,6 +114,7 @@ final class NativeDragState {
     private(set) var mapping: NativeDragMapping
     private let displayBounds: CGRect
     private let screenBounds: [CGRect]
+    private let buttonGapRadius: CGFloat?
     private var synthesizedPointer: CGPoint
     private(set) var previewFrame: CGRect
     private enum PointerSpace { case original, awaitingWarp, warped }
@@ -106,12 +130,14 @@ final class NativeDragState {
         mapping: NativeDragMapping,
         displayBounds: CGRect,
         screenBounds: [CGRect],
-        frame: CGRect
+        frame: CGRect,
+        buttonGapRadius: CGFloat? = nil
     ) {
         self.windowID = windowID
         self.mapping = mapping
         self.displayBounds = displayBounds
         self.screenBounds = screenBounds
+        self.buttonGapRadius = buttonGapRadius
         synthesizedPointer = mapping.anchor
         previewFrame = frame
     }
@@ -129,6 +155,21 @@ final class NativeDragState {
         synthesizedPointer = anchor
         previewFrame = frame
         return true
+    }
+
+    func titleBarStep(toward destination: CGPoint) -> CGPoint? {
+        let anchor = mapping.anchor
+        let dx = destination.x - anchor.x
+        let dy = destination.y - anchor.y
+        let distance = hypot(dx, dy)
+        // Leave half a point for hit testing at rounded coordinates. Without
+        // button geometry, split only large jumps or exits from the window.
+        let limit = buttonGapRadius.map { $0 - 0.5 } ?? 20
+        guard distance > 0, distance >= limit || !previewFrame.contains(destination) else { return nil }
+        let stepLength = min(2, buttonGapRadius.map { $0 / 2 } ?? 2)
+        let scale = min(1, stepLength / distance)
+        let step = CGPoint(x: anchor.x + dx * scale, y: anchor.y + dy * scale)
+        return previewFrame.contains(step) && displayBounds.contains(step) ? step : anchor
     }
 
     func translate(_ point: CGPoint) -> CGPoint {

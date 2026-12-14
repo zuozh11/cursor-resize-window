@@ -116,7 +116,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         case .leftMouseDown:
             // A quick release may still be buffered when the next click arrives.
             if case .waiting(let move) = gesture, move.release != nil {
-                deliverInitialMove(marker: move.marker, post: post)
+                deliverInitialMove(move, post: post)
             }
             // During delayed cursor restoration, the hardware still points at
             // the previous title bar but the user is clicking the shadow.
@@ -131,7 +131,10 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         case .leftMouseDragged:
             let marker = event.getIntegerValueField(.eventSourceUserData)
             if InitialMove.isDelivery(marker) {
-                deliverInitialMove(marker: marker, post: post)
+                // A physical sample or a new press may have beaten this signal.
+                if case .waiting(let move) = gesture, move.marker == marker {
+                    deliverInitialMove(move, post: post)
+                }
                 return false
             }
             return drag(event, post: post)
@@ -189,8 +192,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
                 rewrite(event, at: location, state: state)
                 if state.isMove {
                     let move = InitialMove(state: state, drag: event.copy() ?? event)
-                    gesture = .waiting(move)
-                    move.schedule()
+                    waitForMove(move)
                     return false
                 }
                 updateFeedback(state, at: location)
@@ -202,8 +204,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
             // If physical input beats the queued signal, deliver it directly.
             // The signal can no longer claim this gesture after the transition.
             if DispatchTime.now() >= move.deadline {
-                gesture = .dragging(.native(move.state))
-                move.state.beginPreviewMovement(at: event.location)
+                prepareInitialMove(move, event: event)
                 updateFeedback(move.state, at: event.location)
                 return true
             }
@@ -219,9 +220,21 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func deliverInitialMove(marker: Int64, post: (CGEvent) -> Void) {
-        guard let move = gesture.takeInitialMove(marker: marker) else { return }
-        move.state.beginPreviewMovement(at: move.drag.location)
+    private func waitForMove(_ move: InitialMove) {
+        gesture = .waiting(move)
+        if eventTap != nil { move.schedule() }
+    }
+
+    private func prepareInitialMove(_ move: InitialMove, event: CGEvent) {
+        if let continuation = move.prepareDelivery(event) {
+            waitForMove(continuation)
+        } else {
+            gesture = .dragging(.native(move.state))
+        }
+    }
+
+    private func deliverInitialMove(_ move: InitialMove, post: (CGEvent) -> Void) {
+        prepareInitialMove(move, event: move.drag)
         post(move.drag)
         updateFeedback(move.state, at: move.drag.location)
         if let up = move.release {
@@ -239,9 +252,11 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         let target = ResizeTarget.from(point: point, frame: frame)
         let displays = activeScreenBounds(visibleOnly: true)
         let nativeMapping: NativeDragMapping
+        var buttonGapRadius: CGFloat?
         if target == .move {
-            let gap = trafficLightAnchor(for: window).map {
-                CGPoint(x: frame.minX + ($0.x - axFrame.minX), y: frame.minY + ($0.y - axFrame.minY))
+            let buttons = trafficLightGap(for: window)
+            let gap = buttons.map {
+                CGPoint(x: frame.minX + ($0.midX - axFrame.minX), y: frame.minY + ($0.midY - axFrame.minY))
             }
             guard let move = NativeDragMapping.move(
                 pointer: point, frame: frame, displays: displays,
@@ -249,6 +264,9 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
                 isBackground: { self.isWindowBackground(at: $0, of: window) }
             ) else { return nil }
             nativeMapping = move
+            if let buttons, move.anchor == gap {
+                buttonGapRadius = min(buttons.width, buttons.height) / 2
+            }
         } else {
             nativeMapping = NativeDragMapping(pointer: point, frame: frame, target: target)
         }
@@ -258,7 +276,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
                 mapping: nativeMapping,
                 displayBounds: displayBounds,
                 screenBounds: target == .move ? activeScreenBounds(visibleOnly: false) : [],
-                frame: frame
+                frame: frame, buttonGapRadius: buttonGapRadius
             )
             activateApplicationIfNeeded(for: window)
             dragFeedbackOverlay?.begin(at: nativeMapping.anchor, windowFrame: frame, target: target)
@@ -268,7 +286,7 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         return .accessibility(AccessibilityDrag(window: window, point: point, frame: frame, target: target))
     }
 
-    private func trafficLightAnchor(for window: AXUIElement) -> CGPoint? {
+    private func trafficLightGap(for window: AXUIElement) -> CGRect? {
         func buttonFrame(for attribute: String) -> CGRect? {
             var value: CFTypeRef?
             guard AXUIElementCopyAttributeValue(window, attribute as CFString, &value) == .success,
@@ -292,9 +310,9 @@ public final class WindowResizeApp: NSObject, NSApplicationDelegate {
         let gapBottom = min(yellowFrame.maxY, greenFrame.maxY)
         guard gapTop < gapBottom else { return nil }
 
-        return CGPoint(
-            x: yellowFrame.maxX + (greenFrame.minX - yellowFrame.maxX) / 2,
-            y: gapTop + (gapBottom - gapTop) / 2
+        return CGRect(
+            x: yellowFrame.maxX, y: gapTop,
+            width: greenFrame.minX - yellowFrame.maxX, height: gapBottom - gapTop
         )
     }
 
